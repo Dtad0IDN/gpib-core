@@ -94,55 +94,38 @@ gpib_status_t gpib_result_ack(gpib_context_t *ctx, gpib_handle_t handle) {
         return GPIB_INVALID_HANDLE;
     }
     if (ctx->lifecycle == GPIB_LC_INITIALIZED) {
-        return kind_valid(handle) ? GPIB_NO_RESULT : GPIB_INVALID_HANDLE;
+        return ACK_REJECT(kind_valid(handle) ? GPIB_NO_RESULT : GPIB_INVALID_HANDLE);
     }
     if (handle.kind == (uint8_t)GPIB_HANDLE_BLOCK) {
         int s = gpib_ledger_block_slot(ctx, handle);
         if (s < 0) {
-            return GPIB_INVALID_HANDLE; /* stale/double/wrong-kind */
+            return ACK_REJECT(GPIB_INVALID_HANDLE); /* stale/double/wrong-kind */
         }
         if (ctx->block[s].state != BLOCK_RESULT_READY) {
-            return GPIB_NO_RESULT;
+            return ACK_REJECT(GPIB_NO_RESULT);
         }
-        /* Ownership returns to the application here and only here
-         * (REQ-032/R9); the generation bump invalidates this handle.
-         * R17-02 (anti-ABA): a generation must never wrap back into a
-         * value it already held -- a full uint32 turn made a STALE
-         * handle re-validate against a NEW block in the same slot. At
-         * exhaustion the slot is RETIRED from circulation for the rest
-         * of the instance (BLOCK_APP_OWNED is not findable as free
-         * only if we mark it; use the quarantine flag semantics: the
-         * simplest permanent-retire marker is a state the free-finder
-         * skips). */
+        RES(gpib_res_release(ctx, handle));
+        /* ACK always returns ownership. Retirement only prevents future
+         * allocation in this epoch, it never pins the application buffer. */
         struct gpib_block_record *b = &ctx->block[s];
-        if (b->generation == UINT32_MAX) {
-            /* Retire: this slot will never be handed out again. */
-            b->generation = 0;
-            b->state = BLOCK_WAIT_QUIESCENCE; /* not BLOCK_APP_OWNED:
-                                               * find_free skips it */
-            b->retired = true;
-            memset(&b->result, 0, sizeof(b->result));
-            b->txn_slot = 0;
-            b->txn_generation = 0;
-            GPIB_TRACE(ctx, GPIB_TRC_ACK_BLOCK, (uint16_t)s, 0, 1u);
-            return GPIB_OK;
-        }
+        b->retired = b->generation == UINT32_MAX;
         b->generation++;
         b->state = BLOCK_APP_OWNED;
         memset(&b->result, 0, sizeof(b->result));
         b->txn_slot = 0;
         b->txn_generation = 0;
-        GPIB_TRACE(ctx, GPIB_TRC_ACK_BLOCK, (uint16_t)s, b->generation, 0);
+        GPIB_TRACE(ctx, GPIB_TRC_ACK_BLOCK, (uint16_t)s, b->generation, b->retired);
         return GPIB_OK;
     }
     if (handle.kind == (uint8_t)GPIB_HANDLE_TXN) {
         int s = gpib_ledger_txn_slot(ctx, handle);
         if (s < 0) {
-            return GPIB_INVALID_HANDLE;
+            return ACK_REJECT(GPIB_INVALID_HANDLE);
         }
         if (ctx->txn[s].state != TXN_RESULT_READY) {
-            return GPIB_NO_RESULT;
+            return ACK_REJECT(GPIB_NO_RESULT);
         }
+        RES(gpib_res_release(ctx, handle));
         /* Releases ONLY the transaction slot; block records, block handles
          * and block memory are deliberately untouched (FIX-01/REQ-070). */
         struct gpib_txn_record *t = &ctx->txn[s];
@@ -170,5 +153,5 @@ gpib_status_t gpib_result_ack(gpib_context_t *ctx, gpib_handle_t handle) {
         GPIB_TRACE(ctx, GPIB_TRC_ACK_TXN, (uint16_t)s, t->generation, 0);
         return GPIB_OK;
     }
-    return GPIB_INVALID_HANDLE;
+    return ACK_REJECT(GPIB_INVALID_HANDLE);
 }

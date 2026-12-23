@@ -154,17 +154,18 @@ gpib_status_t gpib_take_control_sync(gpib_context_t *ctx,
 gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     gpib_handle_t *txn_out, gpib_handle_t *first_block_out) {
     if (ctx == NULL || req == NULL || txn_out == NULL ||
-        first_block_out == NULL) {
+        first_block_out == NULL || txn_out == first_block_out) {
         /* A13: EVERY accepted request creates a first block record whose
          * ownership returns only through its ACK -- a NULL output
-         * pointer used to leak that record permanently (no public API
-         * recovers the handle; deinit wedged in BUSY_RESOURCES). */
+         * or aliased output used to leak a record permanently (deinit wedged in BUSY_RESOURCES). */
         return GPIB_INVALID_ARGUMENT;
     }
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) {
         return GPIB_INVALID_HANDLE;
     }
     if (ctx->line.protocol_busy) return GPIB_BUSY_RESOURCES;
+    if (ctx->device_module && req->kind == GPIB_REQ_DEV_RX) return GPIB_UNSUPPORTED;
+    if (gpib_aad_active(ctx)) return GPIB_BUSY_RESOURCES;
     if (ctx->lifecycle != GPIB_LC_RUNNING) {
         return GPIB_INVALID_STATE; /* default-deny for STOPPING/DRAINING */
     }
@@ -178,11 +179,13 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
          * A fresh SC at power-on (cic_once == false, IFC pulse in flight)
          * submits fine; dispatch is gated on the FSM reaching CIC.
          * A non-SC that never held CIC is refused outright. */
+        GPIB_TRACE(ctx, GPIB_TRC_NOT_CIC, 0, req->kind, 0);
         return GPIB_NOT_CIC;
     }
     if (gpib_line_mode(ctx) && ctx->line.ctrl.main == GPIB_C_CIDS &&
         !ctx->system_controller &&
         req->kind != GPIB_REQ_DEV_TX && req->kind != GPIB_REQ_DEV_RX) {
+        GPIB_TRACE(ctx, GPIB_TRC_NOT_CIC, 0, req->kind, 0);
         return GPIB_NOT_CIC;
     }
 #endif
@@ -338,6 +341,7 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     int t = gpib_ledger_find_free_txn(ctx);
     int b = gpib_ledger_find_free_block(ctx);
     if (t < 0 || b < 0) {
+        RES(gpib_res_full(ctx, t < 0, b < 0));
         return GPIB_BUSY_RESOURCES; /* rejection transfers no ownership */
     }
     struct gpib_txn_record *tr = &ctx->txn[t];
@@ -465,7 +469,8 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
         tr->generation);
     *first_block_out = gpib_make_handle(ctx, (uint8_t)GPIB_HANDLE_BLOCK,
         (uint16_t)b, br->generation);
-    GPIB_TRACE(ctx, GPIB_TRC_SUBMIT, (uint16_t)t, tr->generation, 0);
+    GPIB_TRACE(ctx, GPIB_TRC_SUBMIT, (uint16_t)t, tr->generation, tr->generation);
+    RES(gpib_res_hold(ctx, b, true));
     return GPIB_OK;
 }
 
@@ -807,6 +812,7 @@ gpib_status_t gpib_submit_block(gpib_context_t *ctx, gpib_handle_t txn,
     }
     int b = gpib_ledger_find_free_block(ctx);
     if (b < 0) {
+        RES(gpib_res_full(ctx, false, true));
         return GPIB_BUSY_RESOURCES;
     }
     struct gpib_txn_record *tr = &ctx->txn[s];
@@ -824,6 +830,7 @@ gpib_status_t gpib_submit_block(gpib_context_t *ctx, gpib_handle_t txn,
     *block_out = gpib_make_handle(ctx, (uint8_t)GPIB_HANDLE_BLOCK,
         (uint16_t)b, br->generation);
     GPIB_TRACE(ctx, GPIB_TRC_SUBMIT_BLOCK, (uint16_t)b, (uint16_t)s, 0);
+    RES(gpib_res_hold(ctx, b, false));
     return GPIB_OK;
 }
 

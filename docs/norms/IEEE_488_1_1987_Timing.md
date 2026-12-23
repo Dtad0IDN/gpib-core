@@ -1,8 +1,8 @@
 # IEEE 488.1-1987 — Normative Timing Baseline (Table 39)
 
-Status: **[B-STD]** working basis per STD-001; transcribed from the project
-copy of the standard (Table 39). Numeric norm for the timing engine and VT
-thresholds. Clause references pending final clause-numbering pass.
+Basis: ANSI/IEEE Std 488.1-1987, 3.8 and Table 39. See 3.3 for
+driver requirements and the [revision 19 test matrix](../IEEE488_1_TIMING_RU.md)
+for software coverage and outstanding measurements.
 
 Convention (footnote * of the table):
 
@@ -37,19 +37,16 @@ Footnotes:
 
 ## Engineering consequences for this core
 
-1. **t2 <= 200 ns is not achievable by a software GPIO handshake** (this is
-   a hardware-path requirement). Consequence for the compliance matrix:
-   software-handshake builds will deviate on t2; measure the actual ATN
-   response at VT2 and record the deviation honestly. This matches the
-   project plan: VT2 inter-block pause / activation latency metrics.
-2. **T1** selects the port transceiver mode policy: open-collector builds
-   use >= 2 us; three-state-capable ports may use the reduced values —
-   parameter of the port adapter (port_contract `transceiver_mode`, [P]).
-3. **T8 > 100 us** drives the System Controller IFC assertion length when
-   the IFC path is implemented (Controller role, later increment).
-4. **T7 >= 500 ns** applies between ATN assertion and command-byte DAV by
-   the controller (the "current talker must see ATN" window).
-5. Open-collector T9/T10 (>= 1.5 us) shape the EOI/DAV delay steps of the
-   SH byte-cycle in the line-level executor.
-
-This edition defines T1..T10 (no T11+; those belong to later documents).
+1. t2, t4 and t5 bound response latency. A transition in one owner step
+   is a logical check. Measure worst-case propagation at the connector.
+   A 1 MHz timer cannot resolve t2 or t5.
+2. The line engine assumes a one-microsecond clock. T1 uses 3 ticks,
+   T3 uses 1 tick, T6 defaults to 12 ticks, T7 uses 2 ticks, T8 defaults
+   to 101 ticks, T9 and T10 use 3 ticks. T1 and T6 require at least
+   3 ticks to cover a 2 us limit across arbitrary clock phases.
+3. T8 covers IFC assertion and REN release. An implementation with
+   a fast oscillator or delayed outputs must budget extra margin.
+4. T7 holds CSWS unless TADS is active. T9 holds CAWS before CACS.
+   T10 holds CSHS before asserting ATN on synchronous takeover.
+5. The portable core uses general limits. Reduced three-state timings
+   require independent driver and system qualification.

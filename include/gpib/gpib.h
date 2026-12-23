@@ -56,7 +56,7 @@ typedef struct gpib_request {
     void *rx_data;                  /* first zero-copy RX block (borrowed) */
     size_t rx_cap;
     size_t rx_min_bytes;            /* stream target for READ (REQ-035) */
-    uint64_t deadline_us;           /* absolute logical us, 0 = none ([P]) */
+    uint64_t deadline_us;           /* absolute us, 0 disables, horizon < 2^63 us */
     const uint8_t *cmd_list;        /* SEND COMMAND: ATN command bytes */
     size_t cmd_len;
     size_t *find_out;               /* FINDRQS: result index output */
@@ -74,7 +74,11 @@ typedef struct gpib_status_info {
     size_t open_transactions;
     size_t accepted_blocks;
     size_t unacked_results;
-    bool srq_active; /**< observed SRQ line (line ports, idle polling) */
+    bool srq_active;  /**< last sampled level, initially false */
+    bool srq_pending; /**< assertion observed since last successful take */
+    gpib_address_t own_address; /**< current address, including SETADD changes */
+    bool remote; /**< disable programmable local controls in REMS/RWLS */
+    bool lockout; /**< local return inhibited in LWLS/RWLS */
 } gpib_status_info_t;
 
 /** Fixed zombie/fault diagnostic (RECOVERY_CONTRACT --4). */
@@ -91,10 +95,10 @@ typedef struct gpib_fault_snapshot {
     gpib_term_reason_t stop_reason;
     bool action_quiesced;
     bool executor_quiesced;
-    size_t accepted_blocks;
-    size_t unacked_blocks;
-    size_t quarantined_blocks;
-    uint64_t srq_events;
+    size_t accepted_blocks;    /**< all slots still held, including quarantine */
+    size_t unacked_blocks;     /**< subset ready for block ACK, excludes txn results */
+    size_t quarantined_blocks; /**< subset pinned without safe ACK */
+    uint64_t srq_events; /* queued SRQ facts only, not sampled levels */
     uint64_t dropped_stale_events;
     uint64_t device_events_dropped; /**< Lost raw command bytes. */
     bool command_valid;   /**< ATN command captured by P1 yield */
@@ -170,7 +174,7 @@ gpib_status_t gpib_get_fault_snapshot(gpib_context_t *ctx,
  * Accept a request: atomically reserves the transaction terminal record plus
  * the slot of every block offered now; rejection transfers no ownership
  * (REQ-032/033, TXN-01). Remote-addressed operations are Controller-only
- * (REQ-017).
+ * (REQ-017). txn_out and first_block_out must be distinct.
  *
  * IEEE 488.2 section 16, Controller line ports. Zero-initialize req.
  * SEND_SETUP and SEND require listeners/listener_count. SEND and
@@ -399,7 +403,9 @@ gpib_status_t gpib_request_cancel(gpib_context_t *ctx, gpib_handle_t txn);
 
 /**
  * Own-address configuration; unsupported forms are rejected without touching
- * the active configuration (ADDR-06).
+ * the active configuration (ADDR-06). A device in a handshake, addressed
+ * or polling returns BUSY_RESOURCES. Apply persistent changes in the owner,
+ * supplying the saved value at the next gpib_init. See IEEE488_2_4_5_RU.md.
  */
 gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address);
 
@@ -488,6 +494,12 @@ gpib_status_t gpib_device_set_stb(gpib_context_t *ctx, uint8_t stb);
 gpib_status_t gpib_device_service_request(gpib_context_t *ctx, bool rsv);
 
 gpib_status_t gpib_query_status(gpib_context_t *ctx, gpib_status_info_t *out);
+
+/* Owner only. GPIB_OK consumes the pending SRQ notification, GPIB_NO_RESULT
+ * means none. Assertions coalesce. No bus I/O, no serial poll, no change
+ * to srq_active. Queue GPIB_PEVT_SRQ for pulses shorter than a sample.
+ * Includes protocol traffic (e.g. SETADD), not a count of devices. */
+gpib_status_t gpib_take_srq(gpib_context_t *ctx);
 
 /* --- binary trace --------------------------------------------------------- */
 

@@ -1,6 +1,7 @@
 /* IEEE 488.2-1992 section 17. One bounded action or transition per step. */
 #include <string.h>
 #include "gpib_internal.h"
+#include "message_internal.h"
 #include "gpib/gpib_protocols.h"
 
 enum phase {
@@ -11,6 +12,7 @@ enum phase {
 
 gpib_status_t gpib_4882_publish(gpib_context_t *ctx, gpib_4882_t *m) {
     if (!ctx || !m) return GPIB_INVALID_ARGUMENT;
+    if (gpib_aad_active(ctx)) return GPIB_BUSY_RESOURCES;
     if (m->ops && m->ops->pp_capable) {
         gpib_status_t st = gpib_pp_set_ist(ctx, gpib_4882_ist(m));
         if (st != GPIB_OK) return st;
@@ -28,6 +30,7 @@ gpib_status_t gpib_4882_publish(gpib_context_t *ctx, gpib_4882_t *m) {
     }
     ctx->device_rsv = ctx->sr_mode == GPIB_RSV_SRAS;
     m->reqt = false;
+    MSG(gpib_msg_status(m, false));
     return GPIB_OK;
 }
 
@@ -60,7 +63,7 @@ static gpib_status_t finish(gpib_protocol_t *j, gpib_status_t status) {
 
 gpib_status_t gpib_protocol_start(gpib_context_t *ctx, gpib_protocol_t *j,
     const gpib_protocol_plan_t *p) {
-    if (!ctx || !j || !p || (unsigned)p->kind > GPIB_SETADD)
+    if (!ctx || !j || !p || (unsigned)p->kind > GPIB_SETADD_CURRENT)
         return GPIB_INVALID_ARGUMENT;
     if (GPIB_CFG_ROLE != GPIB_ROLE_CONTROLLER) return GPIB_UNSUPPORTED;
     if (ctx->lifecycle != GPIB_LC_RUNNING) return GPIB_INVALID_STATE;
@@ -70,12 +73,16 @@ gpib_status_t gpib_protocol_start(gpib_context_t *ctx, gpib_protocol_t *j,
         if (ctx->txn[i].state == TXN_OPEN || ctx->txn[i].state == TXN_FINISHING)
             return GPIB_BUSY_RESOURCES;
     if (ctx->line.ctrl.main == GPIB_C_CIDS &&
-        (!ctx->system_controller || ctx->line.cic_once)) return GPIB_NOT_CIC;
+        (!ctx->system_controller || ctx->line.cic_once)) {
+        GPIB_TRACE(ctx, GPIB_TRC_NOT_CIC, 1, p->kind, 0);
+        return GPIB_NOT_CIC;
+    }
     if ((p->count && !p->addresses) || p->count > GPIB_CFG_MAX_LISTENERS ||
-        (!p->count && p->kind != GPIB_SETADD) ||
+        (!p->count && p->kind < GPIB_SETADD) ||
+        (p->kind == GPIB_SETADD_CURRENT && p->count) ||
         ((p->kind == GPIB_PASSCTL || p->kind == GPIB_REQUESTCTL) && p->count != 1) ||
         (p->kind == GPIB_TESTSYS && (!p->failures || p->capacity < p->count)) ||
-        (p->kind == GPIB_SETADD && p->capacity && !p->table))
+        (p->kind >= GPIB_SETADD && p->capacity && !p->table))
         return GPIB_INVALID_ARGUMENT;
     for (size_t i = 0; i < p->count; ++i)
         if (!gpib_address_supported(&p->addresses[i]))
@@ -86,7 +93,7 @@ gpib_status_t gpib_protocol_start(gpib_context_t *ctx, gpib_protocol_t *j,
         (!ctx->own_address.secondary_present ||
          p->addresses[0].secondary == ctx->own_address.secondary))
         return GPIB_INVALID_ARGUMENT;
-    if (p->kind == GPIB_SETADD) {
+    if (p->kind >= GPIB_SETADD) {
         for (size_t i = 0; i < p->capacity; ++i) {
             gpib_config_entry_t *e = &p->table[i];
             if (e->has_address && !gpib_address_supported(&e->address))
@@ -98,9 +105,9 @@ gpib_status_t gpib_protocol_start(gpib_context_t *ctx, gpib_protocol_t *j,
         for (size_t i = 0; i < p->capacity; ++i)
             p->table[i].matched = p->table[i].added = false;
     }
-    static const unsigned first[] = { PCB_SEND, ESR_QUERY, TEST_SEND, ADD_SETUP };
+    static const unsigned first[] = { PCB_SEND, ESR_QUERY, TEST_SEND, ADD_SETUP, ADD_SDC };
     *j = (gpib_protocol_t){ .ctx = ctx, .plan = *p, .epoch = ctx->epoch,
-        .state = p->count ? first[p->kind] : FINISH };
+        .state = (p->count || p->kind == GPIB_SETADD_CURRENT) ? first[p->kind] : FINISH };
     ctx->line.protocol_busy = true;
     return GPIB_OK;
 }
@@ -347,6 +354,14 @@ static gpib_status_t issue(gpib_protocol_t *j) {
         q.kind = GPIB_REQ_CMDS;
         q.cmd_list = j->data;
         q.cmd_len = 1;
+        if (j->state == ADD_SDC && j->plan.kind == GPIB_SETADD_CURRENT) {
+            j->data[0] = gpib_mk_mta(ctx->own_address.primary);
+            size_t n = 1;
+            if (ctx->own_address.secondary_present)
+                j->data[n++] = gpib_mk_sad(ctx->own_address.secondary);
+            j->data[n++] = 0x04;
+            q.cmd_len = n;
+        }
         break;
     case ADD_AAD:
         q.kind = GPIB_REQ_SEND_DATA_BYTES;
@@ -423,7 +438,7 @@ gpib_status_t gpib_protocol_step(gpib_protocol_t *j) {
     }
     if (j->state != FINISH && (ctx->lifecycle != GPIB_LC_RUNNING || interrupted ||
         (j->cancel && j->state != ADD_END) ||
-        (j->plan.deadline_us && now >= j->plan.deadline_us))) {
+        gpib_deadline_due(now, j->plan.deadline_us))) {
         j->error = GPIB_PROTO_ABORTED;
         j->reason = interrupted ? GPIB_TERM_IFC :
                     j->cancel ? GPIB_TERM_CANCELED : GPIB_TERM_TIMEOUT;

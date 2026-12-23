@@ -64,7 +64,7 @@ typedef enum gpib_port_event_type {
     GPIB_PEVT_NONE = 0,
     GPIB_PEVT_ATN_COMMAND, /* command byte in `data`; triggers P1 yield */
     GPIB_PEVT_IFC,         /* external IFC observed */
-    GPIB_PEVT_SRQ,         /* sideband request; must NOT terminate a block */
+    GPIB_PEVT_SRQ,         /* SRQ assertion, tag 0 for a bus-wide edge. No release events */
     GPIB_PEVT_DEADLINE,    /* action deadline expired (tag = action gen) */
     GPIB_PEVT_EOI,         /* end-of-identify observed on RX */
     GPIB_PEVT_HISTORY_LOST,/* two mandatory edges lost while masked (EX-04) */
@@ -79,9 +79,9 @@ typedef struct gpib_port_event {
     uint16_t tag;  /* action generation when relevant; 0 = untagged.
                     * F20: matches the FULL uint16_t action generation
                     * (generations are monotonic per action slot and
-                    * wrap at 65536 -- ports must deliver ISR facts
+                    * cycle 1..65535). Ports must deliver tagged facts
                     * within the lifetime of the action that armed
-                    * them, so a wrapped collision cannot occur). */
+                    * them. Use 0 for independent bus-wide events. */
     uint8_t data;  /* command byte for ATN_COMMAND */
     uint8_t line;  /* reserved for GPIO line facts */
 } gpib_port_event_t;
@@ -132,7 +132,10 @@ typedef struct gpib_port {
     /* Bounded electrical release of own outputs; NOT a protocol stop and
      * never an automatic IFC/DCL (RECOVERY_CONTRACT --3). */
     void (*emergency_inhibit)(void *user);
-    /* Monotonic logical microseconds (REQ-024); host model only. */
+    /* Monotonic microseconds (REQ-024), same clock as snap.now_us.
+     * Timestamp the actual sample. Extend a 32-bit timer in the port
+     * before widening to uint64_t. Line holds use modular differences,
+     * not the number of process() calls. */
     uint64_t (*now_us)(void *user);
     /* Move up to `cap` bytes of one bounded step; returns bytes moved. */
     size_t (*transfer)(void *user, gpib_dir_t dir, uint8_t *buf, size_t cap);
@@ -142,6 +145,9 @@ typedef struct gpib_port {
      * executor runs the SH/AH protocol engine instead of the byte pump.
      * Each read_lines call advances the simulated bus by one exchange. */
     bool (*read_lines)(void *user, gpib_line_snap_t *out);
+    /* drive and drive_data must apply outputs before returning. A DMA
+     * enqueue alone is insufficient. Verify propagation to the connector
+     * and maximum response times in hardware (488.1 3.8, Table 39). */
     void (*drive)(void *user, const gpib_line_drive_t *req);
     /* For a PP1 responder during IDY (sampled ATN + EOI), the byte is
      * an open-collector assertion mask: leave every zero bit passive.

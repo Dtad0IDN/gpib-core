@@ -4,6 +4,7 @@
 #include "gpib/gpib_port.h"
 #include "gpib/gpib_storage.h"
 #include "mock_bus.h"
+#include "gpib/gpib_diag.h"
 #include "test_util.h"
 
 /* Core-to-core: TWO real core instances (controller role, addresses 1 and
@@ -128,6 +129,17 @@ static void tc_01_pass_control(void) {
 /* TC-02: multi-controller arbitration — a non-SC controller in CIDS is
  * REFUSED when trying to initiate bus operations (GPIB_NOT_CIC); after
  * the legitimate TCT transfer it may initiate. */
+#if GPIB_CFG_DIAG_LEVEL > 0
+static bool check_ncic(void *user, const char *line, size_t n) {
+    char copy[GPIB_DIAG_LINE_MAX + 1];
+    memcpy(copy, line, n);
+    copy[n] = 0;
+    if (strstr(copy, "visa_hint=VI_ERROR_NCIC code=0xBFFF0060"))
+        *(bool *)user = true;
+    return true;
+}
+#endif
+
 static void tc_02_not_cic_refused(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx_c);
     shared_bus_t bus;
@@ -163,6 +175,12 @@ static void tc_02_not_cic_refused(void) {
         CHECK(gpib_system_reset(&ctx_c, addrs, 1, &t, &b) ==
               GPIB_UNSUPPORTED);
     }
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_diag_stream_t reader = {0};
+    bool found_ncic = false;
+    while (gpib_diag_poll(&ctx_c, &reader, 0, 0, check_ncic, &found_ncic) == GPIB_OK) {}
+    CHECK(found_ncic);
+#endif
     /* No side effects: nothing was armed, nothing on the bus. */
     CHECK(!ctx_c.ifc_request);
     CHECK(!ctx_c.ren_request);

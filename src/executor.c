@@ -112,6 +112,10 @@ bool gpib_executor_try_publish(struct gpib_context *ctx) {
     /* Stream-level completion is decided by txn_after_block_terminal. */
     a->limit = br->queued.len;
     br->state = BLOCK_EXECUTOR_IN_USE; /* dispatch linearization */
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_monitor_start(ctx);
+#endif
+    RES(gpib_res_publish(ctx));
     GPIB_TRACE(ctx, GPIB_TRC_PUBLISH, a->generation, (uint16_t)b, br->queued.txn_seq);
     return true;
 }
@@ -120,6 +124,7 @@ bool gpib_executor_try_publish(struct gpib_context *ctx) {
  * result exists; the pinned block stays in BLOCK_WAIT_QUIESCENCE forever
  * (LED-04/QSC-02) and the instance escalates to STOPPING with a fault. */
 static void fault_history_lost(struct gpib_context *ctx) {
+    MON_CAPTURE(ctx, GPIB_TERM_FAULT, GPIB_FAULT_HISTORY_LOST, -1);
     struct gpib_action *a = &ctx->action;
     /* Only a live action holds a pinned block; an idle action must NOT be
      * marked QUIESCED, otherwise owner accounting would fabricate a result
@@ -140,9 +145,9 @@ static void fault_history_lost(struct gpib_context *ctx) {
      * the remaining RUNNING slice kept stepping DATA_TX on the cancelled
      * block (DAV stayed asserted in STOPPING, the shared bus hung). */
     ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
-    if (gpib_line_mode(ctx)) {
-        gpib_lineexec_release(ctx);
-    }
+    /* A pinned block may prevent DRAINING forever. Withdraw persistent
+     * SRQ/REN/IFC as well as the transfer signals immediately. */
+    if (gpib_line_mode(ctx)) gpib_lineexec_detach(ctx);
     gpib_fault_latch(ctx, GPIB_FAULT_HISTORY_LOST);
     if (ctx->lifecycle == GPIB_LC_RUNNING ||
         ctx->lifecycle == GPIB_LC_INITIALIZED) {
@@ -208,15 +213,26 @@ static void stop_quiesce(struct gpib_context *ctx) {
     ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
     ctx->line.rx_session_open = false; /* C5: a stopped stream is dead */
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    if (gpib_line_mode(ctx) && (ctx->line.ctrl.main == GPIB_C_CPWS ||
+                               ctx->line.ctrl.main == GPIB_C_CPPS)) {
+        /* Cancel IDY without losing ATN. The idle C step starts T9
+         * after this release, before another command can be issued. */
+        ctx->line.idy_rounds = 0;
+        gpib_lineexec_release_hold_atn(ctx);
+        action_quiesce(ctx);
+        return;
+    }
     if (gpib_line_mode(ctx) && ctx->line.ctrl.main == GPIB_C_CTRS) {
         /* TCT is already on the bus. A peer may have taken control
          * even though common DAC was never observed. Never reassert
          * ATN on this stop path. An SC can recover through IFC. */
         ctx->line.ctrl.main = GPIB_C_CIDS;
+        MON_EDGE(ctx, C, line.ctrl.main, GPIB_WHY_STOP);
         ctx->line.ctrl.main_hold = false;
         ctx->line.send_tct = false;
         ctx->action.last_byte_uncertain = true;
         gpib_sh_init(&ctx->line.sh);
+        MON_EDGE(ctx, SH, line.sh.state, GPIB_WHY_STOP);
         ctx->line.sh.require_dac_low = true;
         gpib_lineexec_release(ctx);
         action_quiesce(ctx);
@@ -267,6 +283,7 @@ bool gpib_executor_pump_events(struct gpib_context *ctx, int budget) {
             (gpib_action_busy(ctx) && ctx->action.stop_cause != GPIB_TERM_NONE))
             return false;
     }
+    RES(gpib_res_batch(ctx));
     /* A full batch can still hide a short IFC behind SRQ facts. */
     return false;
 }
@@ -279,10 +296,18 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
     }
     /* Untagged events (IFC from the line) apply globally; tagged events must
      * match the live action generation, else they are stale IRQ facts. */
-    if (ev->tag != 0 && ev->tag != a->generation) {
+    if (ev->tag != 0 && (ev->tag != a->generation || !gpib_action_busy(ctx))) {
         ctx->dropped_stale_events++; /* old front may not act for new action */
         GPIB_TRACE(ctx, GPIB_TRC_STALE_DROP, ev->tag, a->generation,
             (uint32_t)ctx->dropped_stale_events);
+        return;
+    }
+    if (ev->type == (uint8_t)GPIB_PEVT_SRQ) {
+        /* Preserve the diagnostic IRQ count separately from the sticky
+         * application notification. Never end a block on SRQ. */
+        ctx->line.srq_pending = true;
+        ctx->srq_events++;
+        GPIB_TRACE(ctx, GPIB_TRC_SRQ, 0, 0, (uint32_t)ctx->srq_events);
         return;
     }
     if (ev->type == (uint8_t)GPIB_PEVT_DEVICE_CMD) {
@@ -293,8 +318,10 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
         ctx->dev_evt_head = (ctx->dev_evt_head + 1u) % GPIB_CFG_DEVICE_EVENTS;
         if (ctx->dev_evt_count < GPIB_CFG_DEVICE_EVENTS) {
             ctx->dev_evt_count++;
+            RES(gpib_res_events(ctx));
         } else {
             ctx->dev_evt_dropped++;
+            RES(gpib_res_drop(ctx, false));
         }
         GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, ev->data);
         return;
@@ -305,13 +332,11 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
         /* No action is dispatched: an SRQ fact is still counted; any action
          * scoped fact (deadline/ATN/EOI aimed at a finished action) is a
          * late IRQ and may not touch retired blocks.
-         * A02: an UNTAGGED IFC is GLOBAL (488.1 3.3) -- it resets the
+         * A02: an UNTAGGED IFC is GLOBAL (488.1 3.8) -- it resets the
          * device-side interface functions regardless of any operation;
          * dropping it as "stale" left a Listener addressed after the
          * interface had been cleared on the wire. */
-        if (ev->type == (uint8_t)GPIB_PEVT_SRQ) {
-            ctx->srq_events++;
-        } else if (ev->type == (uint8_t)GPIB_PEVT_IFC && ev->tag == 0) {
+        if (ev->type == (uint8_t)GPIB_PEVT_IFC && ev->tag == 0) {
             gpib_lineexec_external_ifc(ctx);
             GPIB_TRACE(ctx, GPIB_TRC_STALE_DROP, 0, 0, 0xFEEDu);
         } else {
@@ -335,10 +360,6 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
             a->stop_cause = (uint8_t)GPIB_TERM_IFC;
         }
         break;
-    case (uint8_t)GPIB_PEVT_SRQ:
-        ctx->srq_events++; /* sideband latch: must not terminate the block */
-        GPIB_TRACE(ctx, GPIB_TRC_SRQ, 0, 0, (uint32_t)ctx->srq_events);
-        break;
     case (uint8_t)GPIB_PEVT_DEADLINE:
         if (a->stop_cause == (uint8_t)GPIB_TERM_NONE) {
             a->stop_cause = (uint8_t)GPIB_TERM_TIMEOUT;
@@ -361,7 +382,11 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
  * @param ctx Instance context.
  * @return true while the action is still active.
  */
+#if GPIB_CFG_DIAG_LEVEL >= 2
+static bool executor_round(struct gpib_context *ctx) {
+#else
 bool gpib_executor_step(struct gpib_context *ctx) {
+#endif
     struct gpib_action *a = &ctx->action;
     const struct gpib_port *port = ctx->port;
 
@@ -395,7 +420,7 @@ bool gpib_executor_step(struct gpib_context *ctx) {
      * even when the owner services it late; success is never fabricated
      * from a missed check (PROGRESS_CONTRACT --6). Numeric norms stay [O]. */
     if (a->stop_cause == (uint8_t)GPIB_TERM_NONE && a->deadline_us != 0 &&
-        port->now_us(port->user) >= a->deadline_us) {
+        gpib_deadline_due(port->now_us(port->user), a->deadline_us)) {
         a->stop_cause = (uint8_t)GPIB_TERM_TIMEOUT;
         GPIB_TRACE(ctx, GPIB_TRC_DEADLINE_EXPIRE, a->generation, 0,
             (uint32_t)a->committed);
@@ -411,10 +436,15 @@ bool gpib_executor_step(struct gpib_context *ctx) {
         (a->state == GPIB_ACTION_PUBLISHED || ctx->line.seq == GPIB_LSEQ_DEV_WAIT)) {
         if (a->stop_cause == GPIB_TERM_NONE)
             a->stop_cause = GPIB_TERM_PHASE_INTERRUPTED;
+        MON_CAPTURE(ctx, (gpib_term_reason_t)a->stop_cause, GPIB_FAULT_NONE, -1);
         ctx->line.seq = GPIB_LSEQ_IDLE;
         action_quiesce(ctx);
         return false;
     }
+#endif
+#if GPIB_CFG_DIAG_LEVEL > 0
+    if (a->stop_cause != GPIB_TERM_NONE && gpib_action_busy(ctx))
+        MON_CAPTURE(ctx, (gpib_term_reason_t)a->stop_cause, GPIB_FAULT_NONE, -1);
 #endif
     if (!can_sample && a->stop_cause == GPIB_TERM_NONE)
         return gpib_action_busy(ctx);
@@ -476,6 +506,15 @@ bool gpib_executor_step(struct gpib_context *ctx) {
     return true;
 }
 
+#if GPIB_CFG_DIAG_LEVEL >= 2
+bool gpib_executor_step(struct gpib_context *ctx) {
+    bool active = executor_round(ctx);
+    if (ctx->resources.mailbox != ctx->action.state) gpib_res_mailbox(ctx);
+    gpib_monitor_tick(ctx);
+    return active;
+}
+#endif
+
 static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
     uint16_t slot);
 
@@ -490,6 +529,7 @@ void gpib_executor_account(struct gpib_context *ctx) {
         cause = GPIB_TERM_COMPLETED; /* defensive: quiesced implies a cause */
     }
     a->state = (uint8_t)GPIB_ACTION_RESULT_ACCOUNTED;
+    RES(gpib_res_mailbox(ctx));
     /* C2 (final audit): the stop latch is CONSUMED once its target
      * action reached its single terminal record. It used to stay armed
      * forever: the cancelled slot was excluded from dispatch for its
@@ -532,6 +572,7 @@ void gpib_executor_account(struct gpib_context *ctx) {
         b->internal_payload = ctx->txn[a->txn_slot].poll_byte;
     }
     b->state = BLOCK_RESULT_READY;
+    RES(gpib_res_ready(ctx, a->block_slot, false));
     ctx->txn[a->txn_slot].blocks_terminal++;
     ctx->txn[a->txn_slot].stream_bytes += a->committed;
     if (ctx->txn[a->txn_slot].kind == GPIB_REQ_ALLSPOLL ||
@@ -590,6 +631,8 @@ static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
             cause = GPIB_TERM_COMPLETED;
             end = GPIB_END_LENGTH;
         } else {
+            if (all_known_terminal)
+                GPIB_TRACE(ctx, GPIB_TRC_RX_NEED_BUFFER, slot, 0, t->generation);
             return; /* stay open: stream continues or backpressure pause */
         }
     } else if (cause == GPIB_TERM_NONE) {

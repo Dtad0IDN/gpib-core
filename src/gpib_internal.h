@@ -10,10 +10,26 @@ enum { GPIB_RSV_DIRECT, GPIB_RSV_SRIS, GPIB_RSV_SRWS, GPIB_RSV_SRAS };
 #include "gpib/gpib.h"
 #include "gpib/gpib_port.h"
 #include "gpib/gpib_storage.h"
+#include "gpib/gpib_4882.h"
+
+#include "autoaddr_internal.h"
+static inline bool gpib_aad_active(const struct gpib_context *ctx) {
+    return ctx->device_module && ctx->device_module->aad.phase >= AA_STX;
+}
+void gpib_auto_dab(struct gpib_context *ctx);
+void gpib_discard_responses(struct gpib_context *ctx);
+void gpib_auto_clear(struct gpib_context *ctx, bool ifc);
 
 /* Internal helpers. All entry points run on the single protocol-owner context
  * only (REQ-021, PROGRESS_CONTRACT --2): no cross-context mutation happens in
  * this increment; IRQ/executor paths arrive with the mailbox work (OPEN-03). */
+
+/* Absolute port deadlines use serial time. Both the scheduling horizon
+ * and the maximum observation delay must be less than half a clock turn.
+ * Zero remains the API sentinel for an unlimited operation. */
+static inline bool gpib_deadline_due(uint64_t now, uint64_t deadline) {
+    return deadline != 0 && now - deadline < (UINT64_C(1) << 63);
+}
 
 /* Instance identity manager (R14/REQ-072). */
 gpib_status_t gpib_epoch_next(uint64_t *out);
@@ -144,6 +160,10 @@ void gpib_lineexec_drain_rx(struct gpib_context *ctx);
 /* --- binary trace (trace.c) ----------------------------------------------- */
 
 #if GPIB_CFG_TRACE_EVENTS > 0
+void gpib_diag_sample(struct gpib_context *ctx, const gpib_line_snap_t *snap);
+#define GPIB_DIAG_SAMPLE(ctx, snap) gpib_diag_sample(ctx, snap)
+void gpib_trace_write_at(struct gpib_context *ctx, uint16_t kind, uint16_t a,
+    uint16_t b, uint32_t c, uint64_t stamp);
 void gpib_trace_write(struct gpib_context *ctx, uint16_t kind, uint16_t a,
     uint16_t b, uint32_t c);
 #define GPIB_TRACE(ctx, kind, a, b, c) \
@@ -151,6 +171,63 @@ void gpib_trace_write(struct gpib_context *ctx, uint16_t kind, uint16_t a,
         (uint32_t)(c))
 #else
 #define GPIB_TRACE(ctx, kind, a, b, c) ((void)(ctx))
+#define GPIB_DIAG_SAMPLE(ctx, snap) ((void)(ctx))
 #endif
+
+#if GPIB_CFG_DIAG_LEVEL > 0
+void gpib_monitor_init(struct gpib_context *ctx);
+void gpib_monitor_process(struct gpib_context *ctx);
+void gpib_monitor_start(struct gpib_context *ctx);
+void gpib_monitor_capture(struct gpib_context *ctx, gpib_term_reason_t reason,
+    gpib_fault_code_t fault, int queued_slot);
+gpib_diag_wait_t gpib_monitor_wait(const struct gpib_context *ctx);
+#define MON_CAPTURE(ctx, reason, fault, slot) gpib_monitor_capture(ctx, reason, fault, slot)
+#define MON_LINES(s) ((uint8_t)((s)->dav | ((s)->nrfd << 1) | ((s)->ndac << 2) | \
+    ((s)->atn << 3) | ((s)->eoi << 4) | ((s)->srq << 5) | ((s)->ifc << 6) | ((s)->ren << 7)))
+#define MON_DRIVE(ctx, s) ((ctx)->monitor.drive = MON_LINES(s))
+#else
+#define MON_CAPTURE(ctx, reason, fault, slot) ((void)(ctx))
+#define MON_DRIVE(ctx, s) ((void)(ctx))
+#endif
+#if GPIB_CFG_DIAG_LEVEL >= 2
+void gpib_monitor_tick(struct gpib_context *ctx);
+void gpib_res_tick(gpib_context_t *ctx, uint64_t now);
+void gpib_res_hold(gpib_context_t *ctx, int block, bool first);
+void gpib_res_full(gpib_context_t *ctx, bool txn, bool block);
+void gpib_res_publish(gpib_context_t *ctx);
+void gpib_res_mailbox(gpib_context_t *ctx);
+void gpib_res_detach(gpib_context_t *ctx, bool waiting);
+void gpib_res_ready(gpib_context_t *ctx, int block, bool queued);
+void gpib_res_txn_ready(gpib_context_t *ctx, uint16_t slot);
+void gpib_res_release(gpib_context_t *ctx, gpib_handle_t h);
+gpib_status_t gpib_res_reject(gpib_context_t *ctx, gpib_handle_t h, gpib_status_t status);
+void gpib_res_batch(gpib_context_t *ctx);
+void gpib_res_drop(gpib_context_t *ctx, bool df);
+void gpib_res_events(gpib_context_t *ctx);
+#define RES(call) do { call; } while (0)
+#define ACK_REJECT(status) gpib_res_reject(ctx, handle, status)
+#else
+#define RES(call) ((void)0)
+#define ACK_REJECT(status) (status)
+#endif
+#if GPIB_CFG_DIAG_LEVEL >= 3
+void gpib_monitor_edge(struct gpib_context *ctx, unsigned id, uint8_t state, unsigned cause);
+unsigned gpib_monitor_sh(const struct gpib_context *ctx);
+unsigned gpib_monitor_ah(const struct gpib_context *ctx, bool atn);
+unsigned gpib_monitor_c(const struct gpib_context *ctx, const gpib_c_in_t *in);
+#define MON_EDGE(ctx, id, member, why) do { \
+    if ((ctx)->monitor.current[GPIB_FSM_##id] != (ctx)->member) \
+        gpib_monitor_edge(ctx, GPIB_FSM_##id, (uint8_t)(ctx)->member, (why)); \
+} while (0)
+#else
+#define MON_EDGE(ctx, id, member, why) ((void)(ctx))
+#endif
+#define MON_ADDRESS(ctx, cause) do { \
+    MON_EDGE(ctx, T, line.tk.state, cause); \
+    MON_EDGE(ctx, TE, line.tk.sec, cause); \
+    MON_EDGE(ctx, SP, line.tk.sp, cause); \
+    MON_EDGE(ctx, L, line.ln.state, cause); \
+    MON_EDGE(ctx, LE, line.ln.sec, cause); \
+} while (0)
 
 #endif /* GPIB_INTERNAL_H */

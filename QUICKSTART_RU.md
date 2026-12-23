@@ -24,9 +24,25 @@ cmake -S . -B build && cmake --build build && cd build && ctest
 
 Все тесты должны пройти (код выхода 0). Должно быть:
 ```
-S1/S2: checks=612544 failures=0
-DEVICE: checks=217617 failures=0
+S1/S2: checks=644041 failures=0
+DEVICE: checks=233209 failures=0
 ```
+
+С ревизии 19 для часов с шагом 1 мкс используйте не менее трёх тиков для T1 и T6. Сборка со старыми значениями 2 отклоняется. После сборки запустите отдельный набор командой `.\build\test_s1.exe --suite timing`.
+
+В ревизии 20 добавлен файл `src/autoaddr.c`. Полностью пересоберите проект. Для проверки [автоадресации](docs/IEEE488_2_13_RU.md) выполните `.\build\test_s1.exe --suite autoaddr`.
+
+В ревизии 21 полностью пересоберите проект. Проверка [контроллера, SRQ и отсутствия приёмника](docs/IEEE488_2_14_15_RU.md) запускается командой `.\build\test_s1.exe --suite compliance`.
+
+В ревизии 22 пересоберите приложение и ядро. Проверьте [профиль прибора](docs/IEEE488_2_4_5_RU.md) командой `.\build\test_s1.exe --suite device_profile`.
+
+В ревизии 23 для проверки [сбросов и аварийного восстановления](docs/IEEE488_2_ANNEX_D_RU.md) выполните `.\build\test_s1.exe --suite reset`.
+
+В ревизии 28 выберите роль и профиль в [gpib_config.h](include/gpib/gpib_config.h). Для CubeIDE включите в сборку также `src/message_diag.c` и пересоберите весь проект. [Диагностика IEEE 488.2](docs/GPIB_4882_DIAG_RU.md) проверяется командой `.\build\test_s1.exe --suite msgdiag`.
+
+В ревизии 27 добавьте в проект CubeIDE файлы `src/diag.c`, `src/monitor.c` и `src/resources.c`, если их ещё нет в сборке. Пересоберите ядро и приложение. Запустите `.\build\test_s1.exe --suite resources`. [Руководство по диагностике очередей и владения памятью](docs/GPIB_RESOURCES_RU.md).
+
+В ревизии 24 для [длительной проверки с внесением отказов](docs/GPIB_STRESS_RU.md) выполните `.\build\test_s1.exe --suite endurance`.
 
 Размер каждого буфера Module E по умолчанию составляет 1 КиБ. Для двух буферов по 4 КиБ выполните команды ниже из корня проекта. В CubeIDE добавьте символ `GPIB_CFG_4882_4K` в настройки препроцессора для ядра и приложения. В обычной сборке оставьте его неопределённым. При смене режима нужна полная пересборка.
 
@@ -49,8 +65,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Messages4K
 # Пример CMakeLists.txt
 add_library(gpib-core STATIC
     src/core.c src/submit.c src/results.c src/ledger.c
-    src/executor.c src/trace.c src/proto.c src/lineexec.c
-    src/mod4882.c src/codec4882.c src/protocols.c src/epoch.c src/port_null.c
+    src/executor.c src/trace.c src/diag.c src/monitor.c src/resources.c
+    src/proto.c src/lineexec.c
+    src/mod4882.c src/message_diag.c src/autoaddr.c src/codec4882.c src/protocols.c src/epoch.c src/port_null.c
 )
 target_include_directories(gpib-core PUBLIC include)
 ```
@@ -256,5 +273,5 @@ int main(void) {
 - [Документация API](doc/html/index.html) (сгенерирована Doxygen)
 - `tests/test_lineexec.c` — полные E2E-примеры
 - `tests/oracle_peer.c` — независимая реализация порта
-- `include/gpib/gpib_cfg.h` — ручки для размера/скорости
+- `include/gpib/gpib_config.h` — ручки для размера/скорости
 - [Контракт порта](include/gpib/gpib_port.h) — гарантии G1-G5

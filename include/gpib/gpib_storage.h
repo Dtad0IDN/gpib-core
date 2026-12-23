@@ -26,6 +26,7 @@
 #include <stdint.h>
 
 #include "gpib/gpib_cfg.h"
+#include "gpib/gpib_diag.h"
 #include "gpib/gpib_port.h"
 #include "gpib/gpib_proto.h"
 #include "gpib/gpib_types.h"
@@ -41,7 +42,9 @@ enum {
  * layout-affecting knobs. Bump the seed on storage layout changes,
  * including changes that do not alter sizeof(struct gpib_context). */
 #define GPIB_STORAGE_FINGERPRINT \
-    (0x47504945u ^ ((uint32_t)(GPIB_CFG_ROLE) * 0x9E3779B9u) ^ \
+    (0x4750494Cu ^ ((uint32_t)GPIB_CFG_MESSAGE_BYTES * 0x7F4A7C15u) ^ \
+     ((uint32_t)GPIB_CFG_ERROR_DEPTH * 0x27D4EB2Du) ^ ((uint32_t)GPIB_CFG_SCPI_QUERIES << 30) ^ \
+     ((uint32_t)(GPIB_CFG_DIAG_LEVEL) * 0x85EBCA69u) ^ ((uint32_t)(GPIB_CFG_ROLE) * 0x9E3779B9u) ^ \
      ((uint32_t)(GPIB_CFG_MAX_OPERATIONS) * 0x85EBCA6Bu) ^ \
      ((uint32_t)(GPIB_CFG_MAX_BLOCKS) * 0xC2B2AE35u) ^ \
      ((uint32_t)(GPIB_CFG_TRACE_EVENTS) * 0x27D4EB2Fu) ^ \
@@ -200,6 +203,7 @@ struct gpib_context {
     bool system_controller;
     gpib_address_t own_address;
     const struct gpib_port *port;
+    struct gpib_4882 *device_module; /* optional integrated Module E endpoint */
     /* Instance stop latch: monotonic level, cause, optional target txn.
      * txn_slot == 0xFFFF means "instance-global" (shutdown/IFC/emergency). */
     struct {
@@ -220,6 +224,9 @@ struct gpib_context {
         uint8_t seq;      /* gpib_lseq_t */
         bool ctrl_tct_pulse;   /* TCT accepted this step (receiver side) */
         bool send_tct;         /* controller is sending TCT (sender side) */
+        bool ifc_rose; /* do not expire T8 on the snapshot before this edge */
+        bool srq_pending; /* sticky assertion from snapshot or IRQ */
+        bool empty_wait;  /* qualifying passive handshake lines in SDYS */
         gpib_sh_t sh;
         gpib_ah_t ah;
         gpib_addr_engine_t addr;
@@ -278,14 +285,15 @@ struct gpib_context {
     bool last_nrfd, last_ndac; /* preserve our own drive for REN-only requests */
     bool cic_once; /* has EVER held CIC (power-on IFC or TCT) */
     uint32_t idy_rounds; /* AUD-14 runaway cap (time is the real bound) */
-    uint64_t idy_start_us; /* AUD-14: physical IDY start (T6 by time) */
+    /* IDY and an SH byte cannot be active simultaneously. */
+    union {
+        uint64_t idy_start_us; /* physical IDY start, T6 */
+        uint64_t empty_since_us;
+    };
     } line;
 /* Device service-event ring: raw command bytes, oldest-dropped policy
   * with a loss counter; interpretation is the application's until the
      * normative baseline arrives (REQ-016, OPEN-01/02). */
-#ifndef GPIB_CFG_DF_EVENTS
-#define GPIB_CFG_DF_EVENTS 8
-#endif
     uint8_t dev_evt[GPIB_CFG_DEVICE_EVENTS];
     size_t dev_evt_head;
     size_t dev_evt_count;
@@ -346,6 +354,50 @@ struct gpib_context {
     size_t trace_head;   /* next write position */
     size_t trace_count;  /* valid records in the ring */
     uint64_t trace_dropped;
+    uint32_t diag_exclude;
+    bool diag_sample_failed;
+    struct {
+        gpib_diag_report_t first;
+        uint64_t sample_us, process_us, process_gap_us, progress_us;
+        uint32_t serial;
+        uint8_t lines, drive, dio;
+        bool sampled, processed;
+#if GPIB_CFG_DIAG_LEVEL >= 2
+        uint64_t threshold;
+        size_t committed, cmd, post;
+        uint8_t phase, sh, ah, ctrl, action_state;
+        bool stalled;
+#endif
+#if GPIB_CFG_DIAG_LEVEL >= 3
+        uint64_t since[GPIB_FSM_COUNT];
+        uint8_t current[GPIB_FSM_COUNT], previous[GPIB_FSM_COUNT], why[GPIB_FSM_COUNT];
+#endif
+    } monitor;
+#if GPIB_CFG_DIAG_LEVEL >= 2
+    struct {
+        gpib_diag_counts_t counts;
+        uint64_t txn_since[GPIB_CFG_MAX_OPERATIONS], block_since[GPIB_CFG_MAX_BLOCKS];
+        uint64_t mailbox_since, detach_since;
+        /* Descriptor unions no longer exist at RESULT_READY. Retain only
+         * address ranges (never payloads) until the corresponding ACK. */
+        struct gpib_diag_range {
+            uintptr_t address;
+            size_t length;
+        } refs[GPIB_CFG_MAX_OPERATIONS][3];
+        size_t capacity[GPIB_CFG_MAX_BLOCKS];
+        uint8_t request[GPIB_CFG_MAX_BLOCKS], mailbox;
+        bool txn_warn[GPIB_CFG_MAX_OPERATIONS], block_warn[GPIB_CFG_MAX_BLOCKS];
+        bool mailbox_warn, detach_pending, detach_warn;
+    } resources;
+#endif
+#if GPIB_CFG_DIAG_LEVEL >= 3
+    bool diag_fsm_valid;
+    uint64_t diag_fsm;
+#endif
+#if GPIB_CFG_DIAG_LEVEL >= 4
+    bool diag_bus_valid;
+    uint16_t diag_bus;
+#endif
 #endif
 };
 

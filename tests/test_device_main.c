@@ -18,7 +18,12 @@ void suite_async(void);
 void suite_status(void);
 void suite_sync(void);
 void suite_buffers(void);
+void suite_msgdiag(void);
 void suite_remote(void);
+void suite_autoaddr(void);
+void suite_device_profile(void);
+void suite_reset(void);
+void suite_endurance(void);
 
 static uint8_t s_tx[8];
 
@@ -87,7 +92,11 @@ int main(void) {
     }
     CHECK(gpib_recover(&ctx) == GPIB_OK); /* idle RUNNING: allowed */
     CHECK(gpib_trace_query(&ctx, &tinfo) == GPIB_OK);
+#if GPIB_CFG_DIAG_LEVEL >= 2
     CHECK(tinfo.count > 0);
+#elif GPIB_CFG_DIAG_LEVEL == 0
+    CHECK(tinfo.count == 0);
+#endif
     {
         uint8_t cmd = 0;
         CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_NO_RESULT);
@@ -101,7 +110,12 @@ int main(void) {
     suite_status();
     suite_sync();
     suite_buffers();
+    suite_msgdiag();
     suite_remote();
+    suite_autoaddr();
+    suite_device_profile();
+    suite_reset();
+    suite_endurance();
     suite_devmode();
 
     printf("gpib-core DEVICE: checks=%u failures=%u\n", g_checks,

@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "gpib/gpib_4882.h"
+#include "autoaddr_internal.h"
+#include "message_internal.h"
 #include "gpib/gpib_cfg.h"
 
 /* ESR bits (488.2 --10). */
@@ -59,6 +61,7 @@ static void update_status(gpib_4882_t *m, bool assembling) {
     else if (enabled & ~m->enabled) m->reqt = true;
     m->enabled = enabled;
     m->stb_dirty = true;
+    MSG(gpib_msg_status(m, false));
 }
 
 static void stb_recompute(gpib_4882_t *m) {
@@ -71,8 +74,18 @@ void gpib_4882_user_request(gpib_4882_t *m) {
 }
 
 void gpib_4882_device_error(gpib_4882_t *m) {
+    MSG_ASYNC(m, -300);
     m->esr |= ESR_DDE;
     stb_recompute(m);
+}
+
+gpib_status_t gpib_4882_report_error(gpib_4882_t *m, int16_t code) {
+    if (!m || code == -350 || (code <= 0 && (code > -100 || code < -499))) return GPIB_INVALID_ARGUMENT;
+    MSG_ASYNC(m, code);
+    m->esr |= code > 0 ? ESR_DDE : code <= -400 ? ESR_QYE :
+        code <= -300 ? ESR_DDE : code <= -200 ? ESR_EXE : ESR_CME;
+    stb_recompute(m);
+    return GPIB_OK;
 }
 
 /* One response message at a time. Reserve one byte for NL. */
@@ -82,8 +95,11 @@ static void discard_reply(gpib_4882_t *m) {
 }
 
 static void start_message(gpib_4882_t *m) {
-    if (m->resp_len || m->no_data)
+    if (m->resp_len || m->no_data) {
+        MSG_ASYNC(m, -410);
         m->esr |= ESR_QYE;
+        if (m->resp_len) MSG(gpib_msg_output(m, MSG_DISCARD));
+    }
     discard_reply(m);
     stb_recompute(m);
 }
@@ -92,6 +108,9 @@ static bool append_unit(gpib_4882_t *m, const char *s, size_t n) {
     size_t pos = m->resp_len;
     if (m->resp_overflow) return false;
     if (pos + (pos != 0) + n >= sizeof(m->resp)) {
+        MSG_COUNT(m, output_overruns);
+        MSG(gpib_msg_output(m, MSG_OVERFLOW));
+        MSG_ERROR(m, -400);
         discard_reply(m);
         m->resp_overflow = true;
         m->esr |= ESR_QYE;
@@ -101,6 +120,8 @@ static bool append_unit(gpib_4882_t *m, const char *s, size_t n) {
     memcpy(m->resp + pos, s, n);
     m->resp_len = (gpib_4882_length_t)(pos + n);
     m->resp[m->resp_len] = '\n';
+    MSG(if (m->diag.counts.peak_output <= m->resp_len)
+        m->diag.counts.peak_output = (uint16_t)(m->resp_len + 1u));
     return true;
 }
 
@@ -169,11 +190,17 @@ bool gpib_4882_enable(gpib_4882_t *m, uint8_t summary, uint16_t mask) {
 
 bool gpib_4882_enqueue(gpib_4882_t *m, uint8_t summary, uint16_t item) {
     gpib_4882_source_t *s = source(m, summary);
-    if (!s || !s->queue || s->fifo.count == s->fifo.capacity) return false;
+    if (!s || !s->queue) return false;
+    if (s->fifo.count == s->fifo.capacity) {
+        MSG_COUNT(m, fifo_rejects);
+        MSG_EVENT(m, MSG_FIFO, summary, MSG_FULL, s->fifo.count);
+        return false;
+    }
     uint32_t tail = (uint32_t)s->fifo.head + s->fifo.count;
     if (tail >= s->fifo.capacity) tail -= s->fifo.capacity;
     s->fifo.items[tail] = item;
     ++s->fifo.count;
+    MSG_EVENT(m, MSG_FIFO, summary, MSG_PUSH, s->fifo.count);
     stb_recompute(m);
     return true;
 }
@@ -202,7 +229,9 @@ bool gpib_4882_source_query(gpib_4882_t *m, uint8_t summary, gpib_4882_read_t ki
     if (s->queue) {
         if (++s->fifo.head == s->fifo.capacity) s->fifo.head = 0;
         --s->fifo.count;
+        MSG_EVENT(m, MSG_FIFO, summary, MSG_POP, s->fifo.count);
     }
+    MSG(gpib_msg_output(m, MSG_READY));
     stb_recompute(m);
     return true;
 }
@@ -338,7 +367,8 @@ bool gpib_4882_ist(const gpib_4882_t *m) {
 
 void gpib_4882_set_conditions(gpib_4882_t *m, uint8_t conditions) {
     m->pp_conditions = conditions;
-    m->stb_dirty = true; /* publish also refreshes ist */
+    m->stb_dirty = true;
+    MSG(gpib_msg_status(m, false)); /* publish also refreshes ist */
 }
 
 /* A ticket identifies one invocation, not a physical channel. Slots
@@ -413,6 +443,7 @@ static uint8_t trigger(gpib_4882_t *m) {
 static void test_result(gpib_4882_t *m, int32_t result) {
     if (result < -32767 || result > 32767) {
         m->esr |= ESR_DDE;
+        MSG_ERROR(m, -300);
         result = -1; /* invalid callback result cannot indicate success */
     }
     if (numeric_reply(m, result)) m->no_data = false;
@@ -436,6 +467,24 @@ static void self_test(gpib_4882_t *m) {
     test_result(m, result);
 }
 
+static uint8_t failure(gpib_4882_t *m, uint8_t bits, int16_t code) {
+    (void)m;
+    (void)code;
+    MSG_ERROR(m, code);
+    return bits;
+}
+
+static uint8_t numeric_error(gpib_4882_t *m, uint8_t bits, size_t n) {
+    return failure(m, bits, bits == ESR_EXE ? -222 : n ? -120 : -109);
+}
+
+static uint8_t query_args(gpib_4882_t *m, size_t args) {
+    uint8_t error = 0;
+    if (m->indefinite) error |= failure(m, ESR_QYE, -440);
+    if (args) error |= failure(m, ESR_CME, -108);
+    return error;
+}
+
 /* Only these headers constitute known queries, even if the data is bad. */
 static uint8_t query(gpib_4882_t *m, const char *mn, size_t args) {
     uint16_t v = 0;
@@ -450,13 +499,12 @@ static uint8_t query(gpib_4882_t *m, const char *mn, size_t args) {
     else if (pp1(m) && ci4(mn, "*PRE")) v = m->pre;
     else if (pp1(m) && ci4(mn, "*IST")) v = gpib_4882_ist(m);
     else if (opc) v = 1;
-    else if (!test && !idn) return ESR_CME;
+    else if (!test && !idn) return failure(m, ESR_CME, -113);
 
     if (!m->resp_len && !m->resp_overflow) m->no_data = true;
-    if (m->indefinite) return (uint8_t)(ESR_QYE | (args ? ESR_CME : 0u));
-    if (args) return ESR_CME;
+    if (m->indefinite || args) return query_args(m, args);
     if (idn) {
-        if (!m->idn[0]) return ESR_DDE;
+        if (!m->idn[0]) return failure(m, ESR_DDE, -300);
         m->indefinite = true;
         if (append_unit(m, m->idn, strlen(m->idn))) m->no_data = false;
     } else if (test) {
@@ -470,15 +518,145 @@ static uint8_t query(gpib_4882_t *m, const char *mn, size_t args) {
     return 0;
 }
 
-static uint8_t exec_unit(gpib_4882_t *m, const char *mn, size_t len) {
+#if GPIB_CFG_SCPI_QUERIES
+/* Only the absolute error query subset. No inherited SCPI paths. */
+static bool keyword(const char **p, size_t *n, const char *word, size_t short_len) {
+    size_t i = 0;
+    while (i < *n && word[i]) {
+        char c = (*p)[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != word[i]) break;
+        ++i;
+    }
+    if (i != short_len && word[i]) return false;
+    *p += i;
+    *n -= i;
+    return true;
+}
+
+static int system_header(const char *p, size_t n) {
+    if (!n || p[n - 1] != '?') return 0;
+    --n;
+    if (n && *p == ':') { ++p; --n; }
+    if (!keyword(&p, &n, "SYSTEM", 4) || !n || *p != ':') return 0;
+    ++p;
+    --n;
+    if (!keyword(&p, &n, "ERROR", 3)) return 0;
+    if (!n) return 1;
+    if (*p != ':') return 0;
+    ++p;
+    --n;
+    if (keyword(&p, &n, "NEXT", 4)) return n ? 0 : 1;
+    return keyword(&p, &n, "COUNT", 4) && !n ? 2 : 0;
+}
+
+static const char *error_text(int16_t code) {
+    switch (code) {
+    case 0: return "No error";
+    case -100: return "Command error";
+    case -102: return "Syntax error";
+    case -105: return "GET not allowed";
+    case -108: return "Parameter not allowed";
+    case -109: return "Missing parameter";
+    case -113: return "Undefined header";
+    case -120: return "Numeric data error";
+    case -151: return "Invalid string";
+    case -161: return "Invalid block";
+    case -200: return "Execution error";
+    case -222: return "Data out of range";
+    case -300: return "Device error";
+    case -350: return "Queue overflow";
+    case -400: return "Query error";
+    case -410: return "Query interrupted";
+    case -420: return "Query unterminated";
+    case -440: return "Query after indefinite response";
+    default: return "Application error";
+    }
+}
+
+static uint8_t system_error(gpib_4882_t *m, int which, size_t args) {
+    if (!m->resp_len && !m->resp_overflow) m->no_data = true;
+    if (m->indefinite || args) return query_args(m, args);
+    if (which == 2) {
+        if (numeric_reply(m, m->diag.count)) m->no_data = false;
+        return 0;
+    }
+    gpib_4882_error_t item = {0};
+    bool present = gpib_4882_error_peek(m, 0, &item) == GPIB_OK;
+    /* Format a single response unit before committing any destructive read. */
+    char buf[64];
+    size_t pos = 6;
+    unsigned value = (unsigned)(item.code < 0 ? -item.code : item.code);
+    do {
+        buf[--pos] = (char)('0' + value % 10u);
+        value /= 10u;
+    } while (value);
+    if (item.code < 0) buf[--pos] = '-';
+    const char *text = error_text(item.code);
+    size_t len = strlen(text);
+    if (len > sizeof(buf) - 9u) return failure(m, ESR_DDE, -300);
+    buf[6] = ',';
+    buf[7] = '"';
+    memcpy(buf + 8, text, len);
+    buf[8 + len] = '"';
+    if (append_unit(m, buf + pos, 9u + len - pos)) {
+        m->no_data = false;
+        if (present) (void)gpib_4882_error_pop(m, &item);
+    }
+    return 0;
+}
+#endif
+
+#if GPIB_CFG_DIAG_LEVEL >= 2
+/* Emit an allow-listed identifier. Never place arguments or arbitrary
+ * header bytes in the trace, even on an invalid command. */
+static const char *const headers[] = {
+    "UNKNOWN", "*CLS", "*ESE", "*ESR", "*IDN", "*OPC", "*RST", "*SRE",
+    "*STB", "*TST", "*WAI", "*TRG", "*PRE", "*IST", "*PCB", "*DLF", "*AAD"
+};
+const char *gpib_msg_header(unsigned index) {
+    if (index == 253) return "SYST:ERR";
+    if (index == 254) return "SYST:ERR:COUN";
+    return index < sizeof(headers) / sizeof(*headers) ? headers[index] : headers[0];
+}
+
+static unsigned header_id(const char *p, size_t n) {
+    bool q = n && p[n - 1] == '?';
+#if GPIB_CFG_SCPI_QUERIES
+    int system = system_header(p, n);
+    if (system) return 0x100u | (252u + (unsigned)system);
+#endif
+    if (n == 4u + q && p[0] == '*')
+        for (unsigned i = 1; i < sizeof(headers) / sizeof(*headers); ++i)
+            if (ci4(p, headers[i])) return i | (q ? 0x100u : 0u);
+    return q ? 0x100u : 0;
+}
+#endif
+
+static uint8_t exec_unit(gpib_4882_t *m, const char *mn, size_t len, bool sole) {
     trim(&mn, &len);
     size_t h = 0;
     while (h < len && !space(mn[h])) ++h;
+#if GPIB_CFG_DIAG_LEVEL >= 2
+    if (m->diag.emit)
+        MSG_EVENT(m, MSG_UNIT, m->diag.offset, header_id(mn, h), m->diag.message);
+#endif
     const char *p = mn + h;
     size_t n = len - h;
     trim(&p, &n);
     if (h == 5 && mn[4] == '?') return query(m, mn, n);
-    if (h != 4) return ESR_CME;
+#if GPIB_CFG_SCPI_QUERIES
+    int system = system_header(mn, h);
+    if (system) return system_error(m, system, n);
+#endif
+    if (h != 4) return failure(m, ESR_CME, h ? -113 : -102);
+    if (m->aad.phase == AA_NORMAL && (ci4(mn, "*DLF") || ci4(mn, "*AAD"))) {
+        if (n) return failure(m, ESR_CME, -108);
+        if (!m->aad.first || !sole) return failure(m, ESR_EXE, -200);
+        m->aad.phase = ci4(mn, "*DLF") ? AA_DISABLED : AA_STX;
+        m->aad.rsv = false;
+        return 0;
+    }
     if (ci4(mn, "*PCB") && m->controller_capable &&
         GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER) {
         size_t k = 0;
@@ -490,21 +668,26 @@ static uint8_t exec_unit(gpib_4882_t *m, const char *mn, size_t len) {
         if (error & ESR_CME) error = ESR_CME;
         m->pcb_valid = error == 0;
         if (m->pcb_valid) m->pcb = a;
-        return error;
+        return error ? numeric_error(m, error, n) : 0;
     }
     bool pre = pp1(m) && ci4(mn, "*PRE");
     if (pre || ci4(mn, "*ESE") || ci4(mn, "*SRE")) {
         uint16_t arg;
         uint8_t error = decimal(p, n, &arg);
-        if (error) return error;
+        if (error) return numeric_error(m, error, n);
         if (pre) m->pre = arg;
-        else if (arg > 255u) return ESR_EXE;
+        else if (arg > 255u) return failure(m, ESR_EXE, -222);
         else if (ci4(mn, "*ESE")) m->ese = (uint8_t)arg;
         else m->sre = (uint8_t)(arg & 0xBFu);
         return 0;
     }
-    if (n) return ESR_CME;
+    if (n) {
+        bool known = ci4(mn, "*CLS") || ci4(mn, "*OPC") || ci4(mn, "*RST") ||
+                     ci4(mn, "*WAI") || ci4(mn, "*TRG");
+        return failure(m, ESR_CME, known ? -108 : -113);
+    }
     if (ci4(mn, "*CLS")) {
+        ERRORS(m->diag.count = m->diag.head = 0);
         m->esr = 0;
         clear_sources(m);
         m->opc_armed = false;
@@ -514,13 +697,18 @@ static uint8_t exec_unit(gpib_4882_t *m, const char *mn, size_t len) {
     } else if (ci4(mn, "*WAI")) {
         if (!gpib_4882_nop(m)) m->waiting = WAIT_WAI;
     } else if (ci4(mn, "*RST")) {
+        /* Annex D, Table D-5. The return destination is a common
+         * setting. The interface's own address belongs to the core. */
+        m->pcb_valid = false;
+        m->pcb = (gpib_address_t){0};
         m->opc_armed = false;
         m->pending = false;
         retire_all(m->sync);
         if (m->ops && m->ops->reset) m->ops->reset(m->ops->user);
     } else if (ci4(mn, "*TRG")) {
-        return trigger(m);
-    } else return ESR_CME;
+        uint8_t error = trigger(m);
+        return error ? failure(m, error, error == ESR_CME ? -113 : -200) : 0;
+    } else return failure(m, ESR_CME, -113);
     return 0;
 }
 
@@ -541,21 +729,30 @@ static void exec_line(gpib_4882_t *m, size_t start) {
     while (start <= m->line_len) {
         size_t end = start;
         while (end < m->line_len && m->line_buf[end] != ';') ++end;
-        uint8_t error = exec_unit(m, m->line_buf + start, end - start);
+        ERRORS(m->diag.offset = (uint16_t)start);
+        MSG_COUNT(m, units);
+        uint8_t error = exec_unit(m, m->line_buf + start, end - start,
+                                  start == 0 && end == m->line_len);
+        m->aad.first = false;
         m->esr |= error;
         update_status(m, true);
         if (m->waiting) {
             m->resume_at = (gpib_4882_length_t)(end + 1);
+            MSG_COUNT(m, waits);
+            MSG_EVENT(m, MSG_WAIT, m->waiting, m->resume_at, m->diag.message);
             return;
         }
         if ((error & ESR_CME) || end == m->line_len) break;
         start = end + 1;
     }
+    if (m->resp_len) MSG(gpib_msg_output(m, MSG_READY));
     reset_input(m);
     stb_recompute(m);
 }
 
 static void resume(gpib_4882_t *m) {
+    MSG_COUNT(m, resumes);
+    MSG_EVENT(m, MSG_WAIT, WAIT_NONE, m->resume_at, m->diag.message);
     m->waiting = WAIT_NONE;
     update_status(m, true);
     exec_line(m, m->resume_at);
@@ -586,6 +783,7 @@ bool gpib_4882_finish(gpib_4882_t *m, uint32_t ticket, gpib_4882_completion_t re
     retire(m->sync, i);
     /* A resumed *ESR? must see both EXE and any new OPC event. */
     if (result == GPIB_4882_EXEC_ERROR) {
+        MSG_ASYNC(m, -200);
         m->esr |= ESR_EXE;
         stb_recompute(m);
     }
@@ -607,11 +805,19 @@ bool gpib_4882_holdoff(const gpib_4882_t *m) {
 static void interrupt_query(gpib_4882_t *m) {
     if (m->waiting == WAIT_QUERY || m->waiting == WAIT_TEST) {
         m->esr |= ESR_QYE;
+        /* start_message logs an existing partial response/no_data once. */
+        if (!m->resp_len && !m->no_data) MSG_ERROR(m, -410);
         reset_input(m);
     }
 }
 
-static void suppress(gpib_4882_t *m) {
+static void suppress(gpib_4882_t *m, int16_t code) {
+    (void)code;
+    if (!m->line_suppressed) {
+        ERRORS(gpib_msg_error(m, code, m->line_len));
+        MSG(gpib_msg_input(m, true));
+    }
+    m->aad.first = false;
     m->line_suppressed = true;
     m->esr |= ESR_CME;
     stb_recompute(m);
@@ -643,7 +849,7 @@ static bool shielded(gpib_4882_t *m, char c) {
         }
         m->framing = TEXT;
         m->block_left = 0;
-        suppress(m);
+        suppress(m, -161);
         break;
     case BLOCK:
         if (--m->block_left == 0) m->framing = TEXT;
@@ -663,17 +869,25 @@ static bool shielded(gpib_4882_t *m, char c) {
 
 static size_t receive(gpib_4882_t *m, const char *bytes, size_t n, bool *executed) {
     for (size_t k = 0; k < n; ++k) {
-        if (gpib_4882_holdoff(m)) return k;
+        if (gpib_4882_holdoff(m) || m->aad.phase >= AA_DISABLED) return k;
         interrupt_query(m);
-        if (!m->line_len && !m->line_suppressed) start_message(m);
+        if (!m->line_len && !m->line_suppressed) {
+            start_message(m);
+            ERRORS(++m->diag.message);
+        }
         char c = (char)((unsigned char)bytes[k] & 0x7Fu);
         if (shielded(m, c)) continue;
         if (c == '\n') {
             *executed |= gpib_4882_feed_end(m);
         } else if (!m->line_suppressed) {
-            if (m->line_len < GPIB_4882_INPUT_LIMIT)
+            if (m->line_len < GPIB_4882_INPUT_LIMIT) {
                 m->line_buf[m->line_len++] = c;
-            else suppress(m);
+                MSG(if (m->line_len > m->diag.counts.peak_input)
+                    m->diag.counts.peak_input = m->line_len);
+            } else {
+                MSG_COUNT(m, input_overruns);
+                suppress(m, -100);
+            }
         }
     }
     return n;
@@ -691,14 +905,23 @@ bool gpib_4882_feed(gpib_4882_t *m, const char *bytes, size_t n) {
 
 bool gpib_4882_feed_end(gpib_4882_t *m) {
     if (m->waiting) return false;
-    if (m->framing != TEXT && m->framing != INDEF_NL) suppress(m);
+    if (m->framing != TEXT && m->framing != INDEF_NL)
+        suppress(m, m->framing == SINGLE || m->framing == DOUBLE ? -151 : -161);
     bool executed = m->line_len && !m->line_suppressed;
-    if (executed) exec_line(m, 0);
-    else reset_input(m);
+    if (executed) {
+        MSG(gpib_msg_input(m, false));
+        exec_line(m, 0);
+    } else reset_input(m);
     return executed;
 }
 
 void gpib_4882_device_clear(gpib_4882_t *m) {
+    if (m->aad.phase >= AA_NORMAL) {
+        m->aad.phase = AA_NORMAL;
+        m->aad.first = true;
+        m->aad.rsv = false;
+    }
+    if (m->resp_len) MSG(gpib_msg_output(m, MSG_CLEAR));
     m->opc_armed = false;
     reset_input(m);
     discard_reply(m);
@@ -706,24 +929,27 @@ void gpib_4882_device_clear(gpib_4882_t *m) {
 }
 
 bool gpib_4882_get(gpib_4882_t *m) {
-    if (gpib_4882_holdoff(m)) return false;
+    if (gpib_4882_holdoff(m) || m->aad.phase >= AA_STX) return false;
     interrupt_query(m);
     if (m->line_len || m->line_suppressed) {
-        suppress(m);
+        suppress(m, -105);
         return false;
     }
     start_message(m);
     if (!has_trigger(m)) return true;
     uint8_t error = trigger(m);
+    if (error) MSG_ASYNC(m, -200);
     m->esr |= error;
     stb_recompute(m);
     return !error;
 }
 
 bool gpib_4882_talk_request(gpib_4882_t *m) {
+    if (m->aad.phase >= AA_STX) return false;
     if (m->waiting) return false;
     if (m->resp_len) return true;
     if (!m->done && !m->no_data) {
+        MSG_ASYNC(m, -420);
         reset_input(m);
         m->esr |= ESR_QYE;
         stb_recompute(m);
@@ -737,6 +963,7 @@ void gpib_4882_init(gpib_4882_t *m, const char *idn) {
 
 void gpib_4882_init_ex(gpib_4882_t *m, const char *idn, const gpib_4882_ops_t *ops) {
     memset(m, 0, sizeof(*m));
+    ERRORS(m->diag.offset = UINT16_MAX);
     m->ops = ops;
     m->controller_capable = GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER;
     if (valid_id(idn)) memcpy(m->idn, idn, strlen(idn) + 1);
@@ -753,6 +980,7 @@ const char *gpib_4882_response(const gpib_4882_t *m, size_t *len) {
 
 void gpib_4882_response_consumed(gpib_4882_t *m) {
     if (m->waiting || !m->resp_len) return;
+    MSG(gpib_msg_output(m, MSG_DONE));
     discard_reply(m);
     m->done = true;
     stb_recompute(m);
@@ -765,8 +993,15 @@ const char *gpib_4882_wire(const gpib_4882_t *m, size_t *len) {
 
 bool gpib_4882_confirm(gpib_4882_t *m, size_t sent) {
     size_t left;
-    if (!gpib_4882_wire(m, &left) || sent > left) return false;
+    if (!gpib_4882_wire(m, &left) || sent > left) {
+        MSG_COUNT(m, rejected_confirms);
+        MSG_EVENT(m, MSG_REJECT, left, 0, sent > UINT32_MAX ? UINT32_MAX : sent);
+        return false;
+    }
     if (sent == left) gpib_4882_response_consumed(m);
-    else m->resp_sent = (gpib_4882_length_t)(m->resp_sent + sent);
+    else if (sent) {
+        m->resp_sent = (gpib_4882_length_t)(m->resp_sent + sent);
+        MSG(gpib_msg_output(m, MSG_PROGRESS));
+    }
     return true;
 }

@@ -10,7 +10,10 @@ extern "C" {
 /* Optional, caller-owned controller protocols. The other four protocols
  * (RESET, ALLSPOLL, FINDRQS, FINDLSTN_EXT) are native gpib_submit requests. */
 typedef enum gpib_protocol_kind {
-    GPIB_PASSCTL, GPIB_REQUESTCTL, GPIB_TESTSYS, GPIB_SETADD
+    GPIB_PASSCTL, GPIB_REQUESTCTL, GPIB_TESTSYS, GPIB_SETADD,
+    /* Section 13.3 after DCL + 100 ms. Preserve the current listener
+     * set, no input list. Ordinary SETADD with count=0 remains a no-op. */
+    GPIB_SETADD_CURRENT
 } gpib_protocol_kind_t;
 
 typedef struct gpib_selftest_failure {
@@ -18,7 +21,7 @@ typedef struct gpib_selftest_failure {
     int16_t response;
 } gpib_selftest_failure_t;
 
-#define GPIB_ID_FIELD_SIZE 64
+#define GPIB_ID_FIELD_SIZE 67 /* 72 - three commas - three bytes + NUL */
 typedef struct gpib_config_entry {
     char id[3][GPIB_ID_FIELD_SIZE]; /* maker, model, serial, NUL-terminated */
     gpib_address_t address;
@@ -32,7 +35,7 @@ typedef struct gpib_protocol_plan {
     gpib_selftest_failure_t *failures; /* TESTSYS, capacity >= count */
     gpib_config_entry_t *table;       /* SETADD */
     size_t capacity;                  /* output entries */
-    uint64_t deadline_us;             /* absolute port time, 0 disables */
+    uint64_t deadline_us;             /* absolute us, 0 disables, horizon < 2^63 us */
 } gpib_protocol_plan_t;
 
 typedef enum gpib_protocol_error {

@@ -33,6 +33,7 @@ static gpib_status_t busy(struct gpib_context *ctx, gpib_busy_reason_t reason) {
 
 void gpib_fault_latch(struct gpib_context *ctx, gpib_fault_code_t code) {
     uint64_t now = ctx->port->now_us(ctx->port->user);
+    MON_CAPTURE(ctx, GPIB_TERM_FAULT, code, -1);
     if (!ctx->fault_latched) {
         ctx->fault_latched = true;
         ctx->fault_code = code;
@@ -45,6 +46,12 @@ void gpib_fault_latch(struct gpib_context *ctx, gpib_fault_code_t code) {
 /* Wipe keeps the storage fingerprint so the same placement stays
  * re-initializable; old handles die via the epoch manager, never via reuse. */
 static void wipe(struct gpib_context *ctx) {
+#if GPIB_CFG_DIAG_LEVEL > 0
+    if (ctx->device_module) {
+        ctx->device_module->diag.emit = NULL;
+        ctx->device_module->diag.owner = NULL;
+    }
+#endif
     memset(ctx, 0, sizeof(*ctx));
     ctx->storage_fingerprint = GPIB_STORAGE_FINGERPRINT;
 }
@@ -121,6 +128,9 @@ gpib_status_t gpib_init(gpib_context_t *ctx, const gpib_init_params_t *params) {
      * device capability (488.1 Table 27), not a runtime toggle. */
     gpib_pp_init(&ctx->pp, params->pp_capable);
     ctx->pp_ist = false;
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_monitor_init(ctx);
+#endif
     GPIB_TRACE(ctx, GPIB_TRC_INIT, 0, 0, (uint32_t)epoch);
     return GPIB_OK;
 }
@@ -222,9 +232,14 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
         break;
     case GPIB_LC_INITIALIZED:
     case GPIB_LC_DRAINING:
+        RES((void)gpib_diag_check(ctx));
         /* Bounded servicing only; no GPIB I/O. */
         return GPIB_OK;
     case GPIB_LC_RUNNING:
+#if GPIB_CFG_DIAG_LEVEL > 0
+        gpib_monitor_process(ctx);
+        RES(gpib_res_tick(ctx, ctx->monitor.process_us));
+#endif
         /* One bounded owner slice: account -> publish -> step (PRG-02). */
         /* PERF (weak-MCU): the AUD-04 deadline sweep runs ONCE per
          * process call, not per budget iteration -- the deadlines are
@@ -244,7 +259,7 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
                     ctx->action.txn_slot == (uint16_t)i) {
                     continue;
                 }
-                if (now < tr->deadline_us) {
+                if (!gpib_deadline_due(now, tr->deadline_us)) {
                     continue;
                 }
                 if (ctx->line.rx_session_open &&
@@ -252,6 +267,7 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
                     ctx->line.rx_session_gen == tr->generation) {
                     ctx->line.rx_session_open = false;
                 }
+                MON_CAPTURE(ctx, GPIB_TERM_TIMEOUT, GPIB_FAULT_NONE, i);
                 tr->state = TXN_FINISHING;
                 gpib_ledger_terminalize_txn_blocks(ctx, (uint16_t)i);
                 gpib_ledger_try_publish_txn(ctx, (uint16_t)i, GPIB_OK,
@@ -262,6 +278,9 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
             if (ctx->action.state == (uint8_t)GPIB_ACTION_QUIESCED) {
                 gpib_executor_account(ctx);
             }
+            /* A port event can leave RUNNING inside the preceding step.
+             * Never restart idle sampling after a fatal loss of history. */
+            if (ctx->lifecycle != GPIB_LC_RUNNING) break;
             if (ctx->action.state == (uint8_t)GPIB_ACTION_EMPTY ||
                 ctx->action.state == (uint8_t)GPIB_ACTION_RESULT_ACCOUNTED) {
                 if (!gpib_executor_try_publish(ctx)) {
@@ -290,6 +309,7 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
     default:
         return GPIB_INVALID_STATE;
     }
+    RES((void)gpib_diag_check(ctx));
     /* STOPPING: force the global stop latch, drain the action, then finish
      * every transaction and apply the DRAINING guard. */
     if (gpib_action_busy(ctx)) {
@@ -327,8 +347,9 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
     /* Guard of STOPPING -> DRAINING (LIF-07): instance-wide executor
      * quiescence plus terminal records of ALL accepted blocks/transactions;
      * ACTION_QUIESCED of a single action would not be sufficient. */
-    if (ctx->port->executor_quiesced(ctx->port->user) &&
-        gpib_ledger_all_terminal(ctx)) {
+    bool quiesced = ctx->port->executor_quiesced(ctx->port->user);
+    RES(gpib_res_detach(ctx, !quiesced));
+    if (quiesced && gpib_ledger_all_terminal(ctx)) {
         /* T8-01: leaving the bus is an ELECTRICAL act -- the instance
          * releases every output (SC lines included) exactly once here,
          * so an honest port's safe_detached() can certify the detach
@@ -394,7 +415,9 @@ gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address) {
     if (ctx->lifecycle != GPIB_LC_INITIALIZED && ctx->lifecycle != GPIB_LC_RUNNING) {
         return GPIB_INVALID_STATE;
     }
-    if (ctx->line.protocol_busy) return GPIB_BUSY_RESOURCES;
+    if (ctx->line.protocol_busy ||
+        (ctx->device_module && ctx->device_module->aad.phase >= AA_DISABLED))
+        return GPIB_BUSY_RESOURCES;
     if (!gpib_address_supported(&address)) {
         return GPIB_UNSUPPORTED_ADDRESSING; /* active config untouched */
     }
@@ -405,6 +428,15 @@ gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address) {
          * in-flight handshake references the current address state. */
         return GPIB_BUSY_RESOURCES;
     }
+    /* The device can be addressing, handshaking or sourcing a serial
+     * poll with an empty application mailbox. Never reset T/L mid-cycle. */
+    if (ctx->lifecycle == GPIB_LC_RUNNING && gpib_line_mode(ctx) &&
+        ctx->line.ctrl.main == GPIB_C_CIDS &&
+        (ctx->line.ah.state == GPIB_AH_ACDS || ctx->line.ah.state == GPIB_AH_AWNS ||
+         ctx->line.addr.lads || ctx->line.addr.tads || ctx->spas_tx_active ||
+         ctx->line.ln.sec == GPIB_L_LPAS || ctx->line.tk.sec == GPIB_T_TPAS ||
+         ctx->line.tk.sp == GPIB_T_SPMS || ctx->pp.state == GPIB_PP_PPAS))
+        return GPIB_BUSY_RESOURCES;
     if (ctx->line.tcs) return GPIB_BUSY_RESOURCES;
     if (ctx->line.rx_session_open) {
         /* R6-03: an OPEN READ stream holds the addressing latched in the
@@ -414,6 +446,7 @@ gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address) {
     }
     ctx->own_address = address;
     gpib_apply_own_address(ctx); /* every own-address automaton moves with it */
+    MON_ADDRESS(ctx, GPIB_WHY_ADDRESS_CONFIG);
     return GPIB_OK;
 }
 
@@ -550,6 +583,10 @@ gpib_status_t gpib_query_status(gpib_context_t *ctx, gpib_status_info_t *out) {
     out->accepted_blocks = 0;
     out->unacked_results = gpib_ledger_unacked(ctx);
     out->srq_active = ctx->line.srq_seen;
+    out->srq_pending = ctx->line.srq_pending;
+    out->own_address = ctx->own_address;
+    out->remote = ctx->rl.state == GPIB_RL_REMS || ctx->rl.state == GPIB_RL_RWLS;
+    out->lockout = ctx->rl.state == GPIB_RL_LWLS || ctx->rl.state == GPIB_RL_RWLS;
     for (int i = 0; i < GPIB_CFG_MAX_OPERATIONS; i++) {
         gpib_txn_state_t st = ctx->txn[i].state;
         if (st == TXN_RESERVED || st == TXN_OPEN || st == TXN_FINISHING) {
@@ -561,6 +598,14 @@ gpib_status_t gpib_query_status(gpib_context_t *ctx, gpib_status_info_t *out) {
             out->accepted_blocks++;
         }
     }
+    return GPIB_OK;
+}
+
+gpib_status_t gpib_take_srq(gpib_context_t *ctx) {
+    if (!ctx) return GPIB_INVALID_ARGUMENT;
+    if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) return GPIB_INVALID_HANDLE;
+    if (!ctx->line.srq_pending) return GPIB_NO_RESULT;
+    ctx->line.srq_pending = false;
     return GPIB_OK;
 }
 
@@ -638,8 +683,11 @@ gpib_status_t gpib_get_fault_snapshot(gpib_context_t *ctx,
     out->action_quiesced = !gpib_action_busy(ctx);
     out->executor_quiesced = out->action_quiesced &&
         ctx->port->executor_quiesced(ctx->port->user);
-    out->accepted_blocks = 0;
-    out->unacked_blocks = gpib_ledger_unacked(ctx);
+    /* Report pinned storage separately from terminal txn handles. */
+    for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; ++i) {
+        if (ctx->block[i].state != BLOCK_APP_OWNED) ++out->accepted_blocks;
+        if (ctx->block[i].state == BLOCK_RESULT_READY) ++out->unacked_blocks;
+    }
     out->quarantined_blocks = ctx->quarantined_blocks;
     out->srq_events = ctx->srq_events;
     out->dropped_stale_events = ctx->dropped_stale_events;

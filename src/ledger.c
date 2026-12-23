@@ -10,7 +10,7 @@
 /* Keep the private codes lossless when extending the corresponding enums. */
 _Static_assert(BLOCK_RESULT_READY <= UINT8_MAX, "block state exceeds one byte");
 _Static_assert(GPIB_UNSUPPORTED <= UINT8_MAX, "status exceeds one byte");
-_Static_assert(GPIB_TERM_IFC <= UINT8_MAX, "reason exceeds one byte");
+_Static_assert(GPIB_TERM_NO_ACCEPTOR <= UINT8_MAX, "reason exceeds one byte");
 _Static_assert(GPIB_END_CHAR <= UINT8_MAX, "end cause exceeds one byte");
 
 int gpib_ledger_find_free_txn(const struct gpib_context *ctx) {
@@ -105,6 +105,7 @@ void gpib_ledger_terminalize_txn_blocks(struct gpib_context *ctx,
             b->result.bytes_confirmed = 0;
             b->result.last_byte_uncertain = false;
             b->state = BLOCK_RESULT_READY;
+            RES(gpib_res_ready(ctx, i, true));
             t->blocks_terminal++;
         }
     }
@@ -147,6 +148,10 @@ void gpib_ledger_try_publish_txn(struct gpib_context *ctx, uint16_t txn_slot,
     }
     t->result.stb = stb;
     t->state = TXN_RESULT_READY;
+    RES(gpib_res_txn_ready(ctx, txn_slot));
+    /* Include pre-dispatch timeouts. Preserve the full handle generation. */
+    GPIB_TRACE(ctx, GPIB_TRC_RESULT, txn_slot,
+        (unsigned)reason | ((unsigned)status << 8), t->generation);
 }
 
 bool gpib_ledger_all_terminal(const struct gpib_context *ctx) {
@@ -159,12 +164,6 @@ bool gpib_ledger_all_terminal(const struct gpib_context *ctx) {
     for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; i++) {
         gpib_block_state_t st = (gpib_block_state_t)ctx->block[i].state;
         if (st == BLOCK_APP_OWNED || st == BLOCK_RESULT_READY) {
-            continue;
-        }
-        /* R17-02: a RETIRED slot (generation exhausted) is terminally
-         * out of circulation -- its WAIT_QUIESCENCE-like state must not
-         * block the lifecycle drain. */
-        if (ctx->block[i].retired) {
             continue;
         }
         return false;
