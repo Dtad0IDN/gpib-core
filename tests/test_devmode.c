@@ -19,6 +19,18 @@
 #include "gpib/gpib_4882.h"
 #include "../src/gpib_internal.h"
 
+#if GPIB_CFG_DIAG_LEVEL >= 3
+static void check_transition(gpib_context_t *ctx, gpib_diag_machine_t machine,
+    unsigned state, unsigned cause) {
+    gpib_diag_state_t st;
+    REQUIRE(gpib_diag_state(ctx, machine, &st)==GPIB_OK);
+    CHECK(st.state==state && st.cause==cause);
+}
+#define EXPECT_EDGE(id, state, cause) check_transition(&ctx, GPIB_FSM_##id, state, cause)
+#else
+#define EXPECT_EDGE(id, state, cause) ((void)0)
+#endif
+
 static uint8_t s_pat[32];
 static uint8_t s_sink[32];
 
@@ -253,6 +265,11 @@ static void dv_05_df_overflow_fault(void) {
     CHECK(snap.fault_latched);
     CHECK(snap.fault_code == GPIB_FAULT_DF_EVENT_LOST);
     CHECK(snap.df_events_dropped == ctx.df_evt_dropped);
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_diag_report_t first;
+    REQUIRE(gpib_diag_snapshot(&ctx, &first)==GPIB_OK);
+    CHECK(first.fault==GPIB_FAULT_DF_EVENT_LOST && first.fsm[GPIB_FSM_DT]==GPIB_DT_DTAS);
+#endif
     CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
     CHECK(gpib_process(&ctx) == GPIB_OK);
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
@@ -484,6 +501,7 @@ static void dv_addressing(void) {
     start_dev(&ctx, &port);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x45, 0x26 }, 2);
     CHECK(ctx.line.tk.state == GPIB_T_TACS && !ctx.line.addr.lads);
+    EXPECT_EDGE(T, GPIB_T_TACS, GPIB_WHY_ATN_OFF);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x5f }, 1);
     CHECK(ctx.line.tk.state == GPIB_T_TIDS && !ctx.line.addr.tads);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x45, 0x25, 0x27 }, 3);
@@ -491,6 +509,7 @@ static void dv_addressing(void) {
     CHECK(vbus_level(&port.c.bus, VBL_NRFD) && vbus_level(&port.c.bus, VBL_NDAC));
     dv_commands(&ctx, &port, (uint8_t[]){ 0x3f }, 1);
     CHECK(ctx.line.ln.state == GPIB_L_LIDS && !ctx.line.addr.lads);
+    EXPECT_EDGE(L, GPIB_L_LIDS, GPIB_WHY_COMMAND + GPIB_CMD_UNL);
     CHECK(!vbus_level(&port.c.bus, VBL_NRFD) && !vbus_level(&port.c.bus, VBL_NDAC));
 
     REQUIRE(gpib_set_address(&ctx, (gpib_address_t){ 8, 3, true }) == GPIB_OK);
@@ -498,6 +517,7 @@ static void dv_addressing(void) {
     CHECK(!ctx.line.addr.tads && !ctx.line.addr.lads);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x48 }, 1);
     CHECK(!ctx.line.addr.tads && ctx.line.tk.sec == GPIB_T_TPAS);
+    EXPECT_EDGE(TE, GPIB_T_TPAS, GPIB_WHY_COMMAND + GPIB_CMD_MTA);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x63, 0x62 }, 2);
     CHECK(!ctx.line.addr.tads && ctx.line.tk.sec == GPIB_T_TPAS);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x63 }, 1);
@@ -516,6 +536,7 @@ static void dv_addressing(void) {
     vbus_release(&port.c.bus, 1, VBL_IFC);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x28 }, 1);
     CHECK(!ctx.line.addr.lads && ctx.line.ln.sec == GPIB_L_LPAS);
+    EXPECT_EDGE(LE, GPIB_L_LPAS, GPIB_WHY_COMMAND + GPIB_CMD_MLA);
     CHECK(!vbus_level(&port.c.bus, VBL_NRFD) && !vbus_level(&port.c.bus, VBL_NDAC));
     dv_commands(&ctx, &port, (uint8_t[]){ 0x14, 0x63 }, 2);
     CHECK(!ctx.line.addr.lads && ctx.line.ln.sec == GPIB_L_LPIS);
@@ -569,6 +590,7 @@ static void dv_extended_poll(bool rsv) {
     REQUIRE(gpib_device_service_request(&ctx, rsv) == GPIB_OK);
     dv_commands(&ctx, &port, (uint8_t[]){ 0x18, 0x45, 0x64 }, 3);
     CHECK(ctx.line.tk.state == GPIB_T_TIDS && ctx.line.tk.sp == GPIB_T_SPMS);
+    EXPECT_EDGE(SP, GPIB_T_SPMS, GPIB_WHY_COMMAND + GPIB_CMD_SPE);
     CHECK(!vbus_level(&port.c.bus, VBL_DAV) && !port.c.bus.dio_active[0]);
     /* Hold ATN released for two STBs. RQS is constant throughout SPAS. */
     mock_ctrl_read(&port, 5, 2);
@@ -619,6 +641,7 @@ static void dv_remote(void) {
     dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x01, 0x26 }, 3);
     /* GTL did not unlisten us. Foreign MLA must not re-enter REMS. */
     CHECK(ctx.line.addr.lads && ctx.rl.state == GPIB_RL_LOCS);
+    EXPECT_EDGE(RL, GPIB_RL_LOCS, GPIB_WHY_COMMAND + GPIB_CMD_GTL);
     expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
     expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
     empty_df(&ctx);
@@ -962,6 +985,7 @@ static void dv_pp(bool observer, bool tx) {
     vbus_assert(bus, 2, VBL_EOI);
     gpib_lineexec_step(&ctx);
     CHECK(ctx.pp.state == GPIB_PP_PPAS && ctx.line.pp_drove_dio);
+    EXPECT_EDGE(PP, GPIB_PP_PPAS, GPIB_WHY_IDY);
     CHECK(bus->pp_active[0] && bus->pp_value[0] == 0x80 && !bus->dio_active[0]);
     /* PP1 sense is zero. Enabling ESB as the ist source must release DIO8. */
     gpib_4882_t module;

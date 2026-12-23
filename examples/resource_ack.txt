@@ -1,0 +1,20 @@
+G1 epoch=1 us=0 seq=0 lost=0 ev=INIT a=0 b=0 c=1
+G1 epoch=1 us=0 seq=1 lost=0 ev=START a=0 b=0 c=0
+G1 epoch=1 us=0 seq=2 lost=0 ev=SUBMIT txn=0 gen=0
+G1 epoch=1 us=0 seq=3 lost=0 ev=BLOCK_HOLD block=0 txn=0 buf=TX gen=0
+G1 epoch=1 us=110000 seq=4 lost=0 ev=QUEUE_WAIT block=0 txn=0 buf=TX gen=0
+G1 epoch=1 us=110000 seq=5 lost=0 ev=PUBLISH a=1 b=0 c=0
+G1 epoch=1 us=122000 seq=6 lost=0 ev=MBX_WAIT action=1 state=1 age_us=12000
+G1 epoch=1 us=122050 seq=7 lost=0 ev=ACCEPT a=1 b=0 c=0
+G1 epoch=1 us=122050 seq=8 lost=0 ev=MBX_RESUME action=1 state=1 age_us=12050
+G1 epoch=1 us=122050 seq=9 lost=0 ev=COMPLETE a=1 b=0 c=8
+G1 epoch=1 us=122050 seq=10 lost=0 ev=ACCOUNT a=0 b=1 c=1
+G1 epoch=1 us=122050 seq=11 lost=0 ev=BLOCK_READY block=0 txn=0 buf=TX gen=0
+G1 epoch=1 us=122050 seq=12 lost=0 ev=RESULT slot=0 gen=0 status=0 reason=COMPLETED
+G1 epoch=1 us=122050 seq=13 lost=0 ev=ACK_TXN txn=0 next_gen16=1 retired=0
+G1 epoch=1 us=1122050 ev=HEARTBEAT lc=2 phase=IDLE sh=SIDS ah=AIDS ctrl=CIDS action=1 state=5 bytes=8 sample_failed=0 fault=0 wait=IDLE stalled=0 q=0 ta=0 ba=1 mb=0 detach=0
+G1 epoch=1 us=1122050 seq=14 lost=0 ev=ACK_WAIT slot=0 kind=2 gen=0
+G1 epoch=1 us=1322050 ev=HEARTBEAT lc=2 phase=IDLE sh=SIDS ah=AIDS ctrl=CIDS action=1 state=5 bytes=8 sample_failed=0 fault=0 wait=IDLE stalled=0 q=0 ta=0 ba=0 mb=0 detach=0
+G1 epoch=1 us=1322050 seq=15 lost=0 ev=ACK_LATE slot=0 kind=2 gen=0
+G1 epoch=1 us=1322050 seq=16 lost=0 ev=ACK_BLOCK block=0 next_gen16=1 retired=0
+G1 epoch=1 us=1322050 seq=17 lost=0 ev=ACK_REJECT slot=0 kind=2 gen=0 status=3

@@ -46,8 +46,24 @@ bool gpib_line_mode(const struct gpib_context *ctx) {
  * this: a bare gpib_sh_init() leaves the guard off and the empty-bus
  * probe/handshake silently misjudges an absent acceptor. */
 static void sh_reset(struct gpib_context *ctx) {
+    ctx->line.empty_wait = false;
     gpib_sh_init(&ctx->line.sh);
     ctx->line.sh.require_dac_low = true;
+    MON_EDGE(ctx, SH, line.sh.state, GPIB_WHY_RESET);
+}
+
+static void reset_ah(struct gpib_context *ctx) {
+    gpib_ah_init(&ctx->line.ah);
+    MON_EDGE(ctx, AH, line.ah.state, GPIB_WHY_RESET);
+}
+
+static void reset_ifc_handshake(struct gpib_context *ctx) {
+    ctx->line.empty_wait = false;
+    gpib_sh_init(&ctx->line.sh);
+    ctx->line.sh.require_dac_low = true;
+    gpib_ah_init(&ctx->line.ah);
+    MON_EDGE(ctx, SH, line.sh.state, GPIB_WHY_IFC);
+    MON_EDGE(ctx, AH, line.ah.state, GPIB_WHY_IFC);
 }
 
 /* R7-01: THE drive composer. Every port->drive() from this sequencer
@@ -67,6 +83,15 @@ static void sh_reset(struct gpib_context *ctx) {
  */
 void gpib_lineexec_drive_out(struct gpib_context *ctx,
     gpib_line_drive_t *req) {
+    /* Even a stop-path release normally merges SRQ and SC levels. After
+     * emergency_inhibit no transient assertion is permitted during drain. */
+    if (ctx->lifecycle == GPIB_LC_STOPPING && ctx->stop_request.active &&
+        ctx->stop_request.cause == GPIB_TERM_FAULT) {
+        memset(req, 0, sizeof(*req));
+        ctx->port->drive(ctx->port->user, req);
+        MON_DRIVE(ctx, req);
+        return;
+    }
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
     /* AUD-07: drive() carries the FULL state of all outputs. The
      * persistent SR service request must ride EVERY exchange-scoped
@@ -74,13 +99,7 @@ void gpib_lineexec_drive_out(struct gpib_context *ctx,
      * on the wire while SR stayed in SRQS -- a lost service request. */
     req->ren = ctx->line.sc_ren;
     req->ifc = ctx->line.sc_ifc;
-    if (req->ifc && !ctx->line.sc_ifc_last) {
-        /* The first physical drive can be much later than SIAS entry.
-         * Do not charge a scheduling gap against the T8 pulse. */
-        gpib_controller_t *c = &ctx->line.ctrl;
-        c->ifc_start_us = ctx->port->now_us(ctx->port->user);
-        c->ifc_deadline = c->ifc_start_us + c->ifc_dur_us;
-    }
+    bool rise = req->ifc && !ctx->line.sc_ifc_last;
     ctx->line.sc_ifc_last = req->ifc;
     ctx->line.last_nrfd = req->nrfd;
     ctx->line.last_ndac = req->ndac;
@@ -91,7 +110,17 @@ void gpib_lineexec_drive_out(struct gpib_context *ctx,
      * Skip the two SC reads and their stores. */
     req->srq = (ctx->sr.state == GPIB_SR_SRQS);
 #endif
+    if (gpib_aad_active(ctx)) req->srq = ctx->device_module->aad.rsv;
     ctx->port->drive(ctx->port->user, req);
+    MON_DRIVE(ctx, req);
+#if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    if (rise) {
+        gpib_controller_t *c = &ctx->line.ctrl;
+        c->ifc_start_us = ctx->port->now_us(ctx->port->user);
+        c->ifc_deadline = c->ifc_start_us + c->ifc_dur_us;
+        ctx->line.ifc_rose = true;
+    }
+#endif
 }
 
 static void apply_release(struct gpib_context *ctx) {
@@ -129,8 +158,8 @@ void gpib_lineexec_detach(struct gpib_context *ctx) {
     /* The OFF-BUS detach (Rev7 §R7-01 / Rev8 §T8-01): the one place the
      * sequencer releases EVERYTHING electrically, SC lines included --
      * this instance is leaving the bus, so REN/ATN must drop. Called
-     * once at the STOPPING->DRAINING boundary (instance-wide quiescence
-     * proven), never inside an exchange. Deliberately NOT routed through
+     * at the STOPPING->DRAINING boundary or immediately on fatal history
+     * loss, never as an ordinary exchange release. Deliberately NOT routed through
      * drive_out: the composer's job is to PERSIST SC lines, the detach's
      * job is the opposite. Byte-pump ports have no electrical lines --
      * the drive callbacks are optional there. */
@@ -138,6 +167,7 @@ void gpib_lineexec_detach(struct gpib_context *ctx) {
     memset(&req, 0, sizeof(req));
     if (ctx->port->drive != NULL) {
         ctx->port->drive(ctx->port->user, &req);
+        MON_DRIVE(ctx, &req);
     }
     if (ctx->port->drive_data != NULL) {
         ctx->port->drive_data(ctx->port->user, NULL);
@@ -158,6 +188,7 @@ void gpib_lineexec_release(struct gpib_context *ctx) {
 void gpib_lineexec_drain_rx(struct gpib_context *ctx) {
     gpib_line_drive_t req = { .nrfd = true };
     ctx->line.ah.state = GPIB_AH_AWNS;
+    MON_EDGE(ctx, AH, line.ah.state, GPIB_WHY_RX_DRAIN);
     ctx->line.rx_stop_hold = true;
     ctx->line.we_drive_atn = false;
     gpib_lineexec_drive_out(ctx, &req);
@@ -288,7 +319,7 @@ void gpib_lineexec_begin(struct gpib_context *ctx) {
             (!ctx->line.addr.tads || ctx->line.tk.sp == GPIB_T_SPMS)) {
             a->stop_cause = GPIB_TERM_PHASE_INTERRUPTED;
         }
-        if (controller_atn(ctx)) gpib_ah_init(&ctx->line.ah);
+        if (controller_atn(ctx)) reset_ah(ctx);
         return;
     }
     /* A new command after a receive must finish the previous AH
@@ -299,7 +330,7 @@ void gpib_lineexec_begin(struct gpib_context *ctx) {
         ctx->line.seq = GPIB_LSEQ_TAKE_CONTROL;
         return;
     }
-    if (!ctx->line.tcs) gpib_ah_init(&ctx->line.ah);
+    if (!ctx->line.tcs) reset_ah(ctx);
     ctx->line.n_post = 0;
     ctx->line.post_pos = 0;
     if (tr->kind == GPIB_REQ_TCT) {
@@ -444,6 +475,8 @@ bool gpib_lineexec_byte_pending(const struct gpib_context *ctx) {
 static void finish_action(struct gpib_context *ctx, gpib_term_reason_t cause,
     bool eoi) {
     struct gpib_action *a = &ctx->action;
+    if (cause != GPIB_TERM_COMPLETED)
+        MON_CAPTURE(ctx, cause, GPIB_FAULT_NONE, -1);
     a->stop_cause = (uint8_t)cause;
     a->eoi_terminated = eoi;
     if (cause != GPIB_TERM_COMPLETED && gpib_lineexec_byte_pending(ctx))
@@ -501,7 +534,10 @@ static void finish_action(struct gpib_context *ctx, gpib_term_reason_t cause,
         stop_state = true;
     }
     if (!session_kept && !stop_state && !ren_only(&ctx->txn[a->txn_slot])) {
-        if (cause == GPIB_TERM_COMPLETED && ctx->line.we_drive_atn &&
+        bool poll_fault = cause == GPIB_TERM_FAULT &&
+                          ctx->line.ctrl.main == GPIB_C_CPWS;
+        if ((cause == GPIB_TERM_COMPLETED || cause == GPIB_TERM_NO_ACCEPTOR ||
+             poll_fault) && ctx->line.we_drive_atn &&
             gpib_line_mode(ctx) &&
             ctx->line.ctrl.main != GPIB_C_CIDS) {
             /* AUD-10: a command-action completing with the bus held:
@@ -540,7 +576,10 @@ static void address_step(struct gpib_context *ctx, bool atn, bool ifc,
         ti.cmd = li.cmd = *cmd;
     }
     gpib_talker_step(&ctx->line.tk, &ti, &to);
-    gpib_listener_step(&ctx->line.ln, &li, &lo);
+    if (!ctx->device_module || ctx->device_module->aad.phase != AA_DISABLED)
+        gpib_listener_step(&ctx->line.ln, &li, &lo);
+    MON_ADDRESS(ctx, ifc ? GPIB_WHY_IFC : cmd ? GPIB_WHY_COMMAND + cmd->cls :
+        atn ? GPIB_WHY_ATN_ON : GPIB_WHY_ATN_OFF);
     ctx->line.addr.tads = ctx->line.tk.state != GPIB_T_TIDS;
     ctx->line.addr.lads = ctx->line.ln.state != GPIB_L_LIDS;
 }
@@ -600,7 +639,29 @@ static void sh_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     in.dac = !snap->ndac;
     in.now_us = snap->now_us;
     in.t1_us = GPIB_CFG_T1_SOURCE_US;
+#if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    /* 15.2(6). With no acceptor, both RFD and DAC stay true. This is
+     * only an error BEFORE DAV, never the DAC of an accepted byte.
+     * Restart after any non-passive sample. Respect T1 independently. */
+    const gpib_sh_t *sh = &ctx->line.sh;
+    if (ctx->line.ctrl.main != GPIB_C_CIDS && sh->state == GPIB_SH_SDYS &&
+        in.rfd && in.dac && !snap->dav && snap->atn == cacs_role) {
+        if (!ctx->line.empty_wait) {
+            ctx->line.empty_wait = true;
+            ctx->line.empty_since_us = snap->now_us;
+        } else if (snap->now_us - ctx->line.empty_since_us >= GPIB_CFG_NO_ACCEPTOR_US &&
+                   snap->now_us - sh->t1_start_us >= sh->t1_deadline_us) {
+            MON_CAPTURE(ctx, GPIB_TERM_NO_ACCEPTOR, GPIB_FAULT_NONE, -1);
+            sh_reset(ctx);
+            finish_action(ctx, GPIB_TERM_NO_ACCEPTOR, false);
+            return;
+        }
+    } else {
+        ctx->line.empty_wait = false;
+    }
+#endif
     gpib_sh_step(&ctx->line.sh, &in, &out);
+    MON_EDGE(ctx, SH, line.sh.state, gpib_monitor_sh(ctx));
     /* The local equivalent of ACDS for our own TCT is a valid TCT
      * on DIO with DAV asserted. This also covers raw SEND COMMAND. */
     ctx->line.send_tct = cacs_role && out.dav_requested && *pos < len &&
@@ -719,7 +780,10 @@ static void pp_sample(struct gpib_context *ctx, const gpib_line_snap_t *snap,
         in.cmd = *accepted;
     }
     gpib_pp_step(&ctx->pp, &in, &out);
-    if (out.drive_level) {
+    MON_EDGE(ctx, PP, pp.state, ctx->pp.state == GPIB_PP_PPAS ? GPIB_WHY_IDY :
+        accepted ? GPIB_WHY_COMMAND + accepted->cls : GPIB_WHY_IDY_END);
+    MON_EDGE(ctx, PP_CFG, pp.cfg, GPIB_WHY_COMMAND + in.cmd.cls);
+    if (out.drive_level && !gpib_aad_active(ctx)) {
         uint8_t mask = (uint8_t)(1u << out.drive_line);
         ctx->port->drive_data(ctx->port->user, &mask);
         ctx->line.pp_drove_dio = true;
@@ -766,6 +830,7 @@ static void ah_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     in.now_us = snap->now_us;
     in.t3_us = LNX_T3_US;
     gpib_ah_step(&ctx->line.ah, &in, &out);
+    MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
     if (listen_cmds && !out.byte_valid) {
         pp_sample(ctx, snap, NULL);
         df_step(ctx, snap, NULL);
@@ -785,8 +850,10 @@ static void ah_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
                 (ctx->dev_evt_head + 1u) % GPIB_CFG_DEVICE_EVENTS;
             if (ctx->dev_evt_count < GPIB_CFG_DEVICE_EVENTS) {
                 ctx->dev_evt_count++;
+                RES(gpib_res_events(ctx));
             } else {
                 ctx->dev_evt_dropped++;
+                RES(gpib_res_drop(ctx, false));
             }
             GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, snap->dio);
         } else {
@@ -926,7 +993,7 @@ static void ah_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     if (listen_cmds && !snap->atn) {
         /* The external controller released ATN: bus is ours again. */
         ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
-        gpib_ah_init(&ctx->line.ah);
+        reset_ah(ctx);
         apply_release(ctx);
         return;
     }
@@ -949,10 +1016,13 @@ static void df_push(struct gpib_context *ctx, gpib_df_event_kind_t kind,
     ctx->df_evt_head = (ctx->df_evt_head + 1u) % GPIB_CFG_DF_EVENTS;
     if (ctx->df_evt_count < GPIB_CFG_DF_EVENTS) {
         ctx->df_evt_count++;
+        RES(gpib_res_events(ctx));
         return;
     }
     ctx->df_evt_dropped++;
+    RES(gpib_res_drop(ctx, true));
     if (!ctx->fault_latched) {
+        MON_CAPTURE(ctx, GPIB_TERM_FAULT, GPIB_FAULT_DF_EVENT_LOST, -1);
         ctx->fault_latched = true;
         ctx->fault_code = GPIB_FAULT_DF_EVENT_LOST;
         ctx->first_fault_us = now_us;
@@ -997,6 +1067,9 @@ static void df_step(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     }
     ctx->rtl_pulse = false; /* one-shot consumption */
     gpib_rl_step(&ctx->rl, &rin, &rout);
+    MON_EDGE(ctx, RL, rl.state, !rin.ren ? GPIB_WHY_REN_RELEASE :
+        rin.cmd_valid && (rin.cmd.cls == GPIB_CMD_LLO || rin.cmd.cls == GPIB_CMD_GTL ||
+        rin.cmd.cls == GPIB_CMD_MLA) ? GPIB_WHY_COMMAND + rin.cmd.cls : GPIB_WHY_RTL);
     if (rout.changed) {
         df_push(ctx, GPIB_DF_REMOTE_STATE, 0, (uint8_t)rout.entered,
             snap->now_us);
@@ -1013,7 +1086,9 @@ static void df_step(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     din.sdc = cmd_valid && cmd.cls == GPIB_CMD_SDC;
     din.lads = lads;
     gpib_dc_step(&ctx->dc, &din, &dout);
+    MON_EDGE(ctx, DC, dc.state, dout.clear_pulse ? GPIB_WHY_COMMAND + cmd.cls : GPIB_WHY_ACDS_END);
     if (dout.clear_pulse) {
+        if (ctx->device_module) gpib_auto_clear(ctx, false);
         df_push(ctx, GPIB_DF_CLEAR,
             din.dcl ? 0x14u : 0x04u, 0, snap->now_us);
     }
@@ -1023,9 +1098,21 @@ static void df_step(struct gpib_context *ctx, const gpib_line_snap_t *snap,
     tin.lads = lads;
     tin.acds = cmd_valid;
     gpib_dt_step(&ctx->dt, &tin, &tout);
+    MON_EDGE(ctx, DT, dt.state, ctx->dt.state == GPIB_DT_DTAS ?
+        GPIB_WHY_COMMAND + GPIB_CMD_GET : GPIB_WHY_ACDS_END);
     if (tout.trigger_pulse) {
+        /* The owner delivers GET to Module E. Retire queued bytes now,
+         * before the next MTA can use the interrupted response. */
+        if (ctx->device_module && ctx->device_module->resp_len &&
+            !gpib_aad_active(ctx) && !gpib_4882_holdoff(ctx->device_module))
+            gpib_discard_responses(ctx);
         df_push(ctx, GPIB_DF_TRIGGER, 0, 0, snap->now_us);
     }
+}
+
+static void restart_hold(gpib_controller_t *c, uint64_t start) {
+    c->main_start_us = start;
+    c->main_deadline = start + c->main_dur_us;
 }
 
 /* Controller function groups: stepped once per bus exchange with the
@@ -1078,11 +1165,33 @@ static void ctrl_fsm_step(struct gpib_context *ctx,
     /* System controller authority (C1) is static; the IFC/REN driver
      * groups take their local requests from the API surfaces. */
     in.rsc = ctx->system_controller;
-    in.sic = ctx->ifc_request || (ctx->line.sc_ifc && !ctx->line.sc_ifc_last);
+    /* drive() may have advanced the clock since snap. Do not compare
+     * an older sample with the new IFC edge as if time had wrapped. */
+    in.sic = ctx->ifc_request || ctx->line.ifc_rose ||
+             (ctx->line.sc_ifc && !ctx->line.sc_ifc_last);
+    ctx->line.ifc_rose = false;
     /* 16.2.8: defer REN edges until our IFC pulse is off the bus. */
     in.sre = (in.sic || ctx->line.sc_ifc || ctx->line.sc_ifc_last)
                  ? ctx->line.sc_ren : ctx->ren_request;
-    gpib_controller_step(&ctx->line.ctrl, &in, &out);
+    /* A quick off/on request can arrive before the first physical
+     * REN release. Start the SRNS interval on released readback. */
+    if (!ctx->line.sc_ren && snap->ren) in.sre = false;
+    gpib_controller_t *c = &ctx->line.ctrl;
+    gpib_c_state_t before = c->main;
+    gpib_controller_step(c, &in, &out);
+    MON_EDGE(ctx, C, line.ctrl.main, gpib_monitor_c(ctx, &in));
+    MON_EDGE(ctx, C_SC, line.ctrl.sc, in.rsc ? GPIB_WHY_SYSTEM_ON : GPIB_WHY_SYSTEM_OFF);
+    MON_EDGE(ctx, C_SRQ, line.ctrl.srq, in.srq ? GPIB_WHY_SRQ_ON : GPIB_WHY_SRQ_OFF);
+    MON_EDGE(ctx, C_IFC, line.ctrl.ifc, !in.rsc ? GPIB_WHY_SYSTEM_OFF :
+        in.sic ? GPIB_WHY_SIC : ctx->monitor.current[GPIB_FSM_C_IFC] == GPIB_C_SIAS ?
+        GPIB_WHY_T8 : GPIB_WHY_SYSTEM_ON);
+    MON_EDGE(ctx, C_REN, line.ctrl.ren, !in.rsc ? GPIB_WHY_SYSTEM_OFF :
+        in.sre ? GPIB_WHY_T8 : GPIB_WHY_SRE_OFF);
+    if ((before == GPIB_C_CPWS || before == GPIB_C_CPPS) &&
+        c->main == GPIB_C_CAWS) {
+        /* IDY has just been released. T9 excludes the release latency. */
+        restart_hold(c, ctx->port->now_us(ctx->port->user));
+    }
     if (out.lost_cic) {
         ctx->line.tcs = false;
         ctx->line.tcs_guard_invalid = false;
@@ -1095,8 +1204,7 @@ static void ctrl_fsm_step(struct gpib_context *ctx,
     if (out.ifc_assert && !ctx->line.sc_ifc) {
         /* Our SC pulse also idles our own T/L/SP. It does not abort
          * the controller action that requested the pulse. */
-        sh_reset(ctx);
-        gpib_ah_init(&ctx->line.ah);
+        reset_ifc_handshake(ctx);
         ctx->line.rx_session_open = false;
         ctx->line.rx_stop_hold = false;
         address_step(ctx, false, true, NULL);
@@ -1124,11 +1232,14 @@ static bool external_ifc_reset(struct gpib_context *ctx,
  * synchronized by the 488.2 status model or set directly by the owner;
  * SPAS comes from the talker pair. One call per round, never more. */
 static void sr_round_eval(struct gpib_context *ctx) {
+    if (gpib_aad_active(ctx)) return; /* preserve the normal request latch */
     gpib_sr_in_t sin;
     gpib_sr_out_t sout;
     sin.rsv = ctx->device_rsv;
     sin.spas = (ctx->line.tk.state == GPIB_T_SPAS);
     gpib_sr_step(&ctx->sr, &sin, &sout);
+    MON_EDGE(ctx, SR, sr.state, sout.rqs ? GPIB_WHY_SERIAL_POLL :
+        sin.rsv ? GPIB_WHY_RSV : GPIB_WHY_REQUEST_CLEARED);
     /* 488.2 11.3.3: entering APRS consumes the request. RQS is held
      * by SR itself throughout SPAS. A second reason waits for APRS exit
      * with rsv LOW, otherwise the 488.1 machine cannot leave APRS. */
@@ -1151,16 +1262,17 @@ static void sync_step(struct gpib_context *ctx, const gpib_line_snap_t *snap) {
         .lads = true, .tcs = true, .now_us = snap->now_us };
     gpib_ah_out_t ah;
     gpib_ah_step(&ctx->line.ah, &in, &ah);
+    MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
     /* A late DAV or missing ATN readback must never shorten a guard. */
     bool invalid = (before == GPIB_C_CSHS && snap->dav) ||
                    (before == GPIB_C_CSWS && !snap->atn);
     if (invalid || ctx->line.tcs_guard_invalid)
-        c->main_start_us = snap->now_us;
+        restart_hold(c, snap->now_us);
     ctx->line.tcs_guard_invalid = invalid;
     ctrl_fsm_step(ctx, snap);
     if (c->main == GPIB_C_CAWS) {
         ctx->line.tcs = false;
-        gpib_ah_init(&ctx->line.ah);
+        reset_ah(ctx);
     }
     gpib_line_drive_t req = { .atn = controller_atn(ctx),
         .nrfd = ctx->line.tcs && !ah.rfd_true,
@@ -1168,17 +1280,25 @@ static void sync_step(struct gpib_context *ctx, const gpib_line_snap_t *snap) {
     gpib_lineexec_drive_out(ctx, &req);
     /* Neither scheduling nor drive callback latency counts as
      * settling time after the actual transition. */
-    if (before != c->main && (c->main == GPIB_C_CSWS || c->main == GPIB_C_CAWS))
-        c->main_start_us = ctx->port->now_us(ctx->port->user);
+    if (before != c->main && (c->main == GPIB_C_CSHS ||
+        c->main == GPIB_C_CSWS || c->main == GPIB_C_CAWS))
+        restart_hold(c, ctx->port->now_us(ctx->port->user));
+}
+
+static void observe_srq(struct gpib_context *ctx, bool asserted) {
+    if (asserted && !ctx->line.srq_seen) ctx->line.srq_pending = true;
+    ctx->line.srq_seen = asserted;
 }
 
 void gpib_lineexec_poll_idle(struct gpib_context *ctx) {
     gpib_line_snap_t snap;
     if (!ctx->port->read_lines(ctx->port->user, &snap)) {
+        GPIB_DIAG_SAMPLE(ctx, NULL);
         return;
     }
+    GPIB_DIAG_SAMPLE(ctx, &snap);
     ctx->line.sample_valid = true;
-    ctx->line.srq_seen = snap.srq;
+    observe_srq(ctx, snap.srq);
     /* F01: an idle device restarts its interface functions on an
      * external IFC too; the round continues in the reset state (AH in
      * AIDS drives passive lines, exactly the post-IFC wire picture). */
@@ -1214,6 +1334,13 @@ static void dev_wait_step(struct gpib_context *ctx,
     /* Resolve SPAS before sampling rsv. A request appearing during a
      * negative poll must wait for the next poll (2.7.3, Fig. 9). */
     if (snap->atn) {
+        /* ATN terminates a device receive hold BEFORE the command
+         * branch returns. Otherwise an unlistened DEV_RX sink still
+         * asserts NDAC in FINDLSTN and blocks the next data phase. */
+        if (ctx->line.ctrl.main == GPIB_C_CIDS) {
+            ctx->line.rx_stop_hold = false;
+            ctx->line.rx_session_open = false;
+        }
         address_atn(ctx);
     } else {
         address_step(ctx, false, snap->ifc, NULL);
@@ -1239,6 +1366,7 @@ static void dev_wait_step(struct gpib_context *ctx,
     in.t3_us = LNX_T3_US;
     if (snap->atn) {
         gpib_ah_step(&ctx->line.ah, &in, &out);
+        MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
         if (!out.byte_valid) {
             pp_sample(ctx, snap, NULL);
             df_step(ctx, snap, NULL);
@@ -1258,8 +1386,10 @@ static void dev_wait_step(struct gpib_context *ctx,
                     (ctx->dev_evt_head + 1u) % GPIB_CFG_DEVICE_EVENTS;
                 if (ctx->dev_evt_count < GPIB_CFG_DEVICE_EVENTS) {
                     ctx->dev_evt_count++;
+                    RES(gpib_res_events(ctx));
                 } else {
                     ctx->dev_evt_dropped++;
+                    RES(gpib_res_drop(ctx, false));
                 }
                 GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, snap->dio);
             }
@@ -1290,9 +1420,40 @@ static void dev_wait_step(struct gpib_context *ctx,
         gpib_lineexec_drive_out(ctx, &req);
         return;
     }
+    /* 488.2 5.1.2: an unaddressed device must leave command AH on
+     * ATN release, even without a submitted action. Do this before
+     * the SPAS and DEV_TX shortcuts. Do not disturb a CIC receive. */
+    if (!in.lads && ctx->line.ctrl.main == GPIB_C_CIDS) {
+        gpib_ah_step(&ctx->line.ah, &in, &out);
+        MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
+    }
     /* Release PPR before any early return into RX, TX or SPAS. */
     pp_sample(ctx, snap, NULL);
     df_step(ctx, snap, NULL);
+    /* Integrated device input. Sample at ACDS, act once at AWNS.
+     * Drive the comparison result in the very same NDAC release. */
+    if (ctx->device_module && ctx->line.ctrl.main == GPIB_C_CIDS &&
+        in.lacs) {
+        gpib_4882_t *m = ctx->device_module;
+        in.rdy = ctx->line.ah.state != GPIB_AH_ACDS &&
+                 !gpib_4882_holdoff(m);
+        gpib_ah_step(&ctx->line.ah, &in, &out);
+        MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
+        if (out.byte_valid) {
+            m->aad.dab = snap->dio;
+            m->aad.end = snap->eoi;
+        }
+        if (out.accepted_event) gpib_auto_dab(ctx);
+        memset(&req, 0, sizeof(req));
+        req.nrfd = !out.rfd_true;
+        req.ndac = !out.dac_true;
+        gpib_lineexec_drive_out(ctx, &req);
+        return;
+    }
+    if (gpib_aad_active(ctx)) {
+        apply_release(ctx);
+        return;
+    }
     /* Serial poll answer: when the talker is in SPAS (SPE armed us) the
      * next byte we source is the STB with RQS --- before any user supply. */
     if (!snap->atn && ctx->line.tk.state == GPIB_T_SPAS &&
@@ -1331,6 +1492,7 @@ static void dev_wait_step(struct gpib_context *ctx,
         sin.now_us = snap->now_us;
         sin.t1_us = GPIB_CFG_T1_SOURCE_US;
         gpib_sh_step(&ctx->line.sh, &sin, &sout);
+        MON_EDGE(ctx, SH, line.sh.state, gpib_monitor_sh(ctx));
         if (sout.byte_accepted) {
             ctx->spas_tx_active = false; /* allow a repeat while SPAS persists */
             if (ctx->sr_mode == GPIB_RSV_DIRECT && ctx->sr.state == GPIB_SR_APRS) {
@@ -1362,6 +1524,7 @@ static void dev_wait_step(struct gpib_context *ctx,
     if (a->state == (uint8_t)GPIB_ACTION_ACTIVE &&
         ctx->line.ctrl.main == GPIB_C_CIDS) {
         if (a->kind == (uint8_t)GPIB_ACTION_TX_BLOCK && talk_ready) {
+            apply_release(ctx); /* release command NRFD/NDAC in this sample */
             ctx->line.seq = (uint8_t)GPIB_LSEQ_DATA_TX;
             sh_reset(ctx);
             ctx->line.tx_pos = 0;
@@ -1392,6 +1555,7 @@ static void dev_wait_step(struct gpib_context *ctx,
         if (ctx->line.ah.state == GPIB_AH_AWNS && !snap->dav) {
             in.rdy = false;
             gpib_ah_step(&ctx->line.ah, &in, &out);
+            MON_EDGE(ctx, AH, line.ah.state, gpib_monitor_ah(ctx, in.atn));
         }
         req.nrfd = true;
         req.ndac = ctx->line.ah.state != GPIB_AH_AWNS;
@@ -1449,6 +1613,7 @@ static void revoke_on_ifc(struct gpib_context *ctx) {
         ctx->line.tcs = false;
         ctx->line.tcs_guard_invalid = false;
         ctx->line.ctrl.main = GPIB_C_CIDS;
+        MON_EDGE(ctx, C, line.ctrl.main, GPIB_WHY_IFC);
         ctx->line.ctrl.main_hold = false;
         ctx->line.ctrl_tct_pulse = false;
         ctx->line.send_tct = false;
@@ -1473,14 +1638,18 @@ static bool external_ifc_reset(struct gpib_context *ctx,
 }
 
 void gpib_lineexec_external_ifc(struct gpib_context *ctx) {
+#if GPIB_CFG_DIAG_LEVEL > 0
+    if (gpib_action_busy(ctx))
+        MON_CAPTURE(ctx, GPIB_TERM_IFC, GPIB_FAULT_NONE, -1);
+#endif
     /* Shared by a sampled IFC and a queued edge. Save the evidence
      * before resetting SH. An independent SR or PP is not reset. */
     if (gpib_lineexec_byte_pending(ctx))
         ctx->action.last_byte_uncertain = true;
     bool sourcing = ctx->line.sh.state == GPIB_SH_STRS;
+    if (ctx->device_module) gpib_auto_clear(ctx, true);
     revoke_on_ifc(ctx);
-    sh_reset(ctx);
-    gpib_ah_init(&ctx->line.ah);
+    reset_ifc_handshake(ctx);
     address_step(ctx, false, true, NULL);
     /* M1/AUD-13: SR and PP are NOT touched by IFC (only pon is). */
     ctx->line.rx_session_open = false;
@@ -1498,10 +1667,12 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
     struct gpib_action *a = &ctx->action;
     gpib_line_snap_t snap;
     if (!ctx->port->read_lines(ctx->port->user, &snap)) {
+        GPIB_DIAG_SAMPLE(ctx, NULL);
         return; /* port could not sample: no progress this step */
     }
+    GPIB_DIAG_SAMPLE(ctx, &snap);
     ctx->line.sample_valid = true;
-    ctx->line.srq_seen = snap.srq;
+    observe_srq(ctx, snap.srq);
     /* F01: external IFC has priority over every data/command logic: the
      * in-flight exchange is aborted with the IFC terminal cause (the
      * last byte fate is unproven) and the IFC-sensitive functions reset. The
@@ -1635,15 +1806,17 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
     }
     case (uint8_t)GPIB_LSEQ_DATA_TX:
         if (snap.atn && !ctx->line.we_drive_atn) {
+            MON_CAPTURE(ctx, GPIB_TERM_PHASE_INTERRUPTED, GPIB_FAULT_NONE, -1);
             /* Deliver loss of TACS to SH before retiring the action.
              * STRS and SWNS both enter SIWS, only STRS is unproven. */
             gpib_sh_in_t lost = { .atn = true };
             gpib_sh_out_t out;
             gpib_sh_step(&ctx->line.sh, &lost, &out);
+            MON_EDGE(ctx, SH, line.sh.state, gpib_monitor_sh(ctx));
             bool dev = ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_TX ||
                        ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_RX;
             if (!dev) {
-                gpib_ah_init(&ctx->line.ah);
+                reset_ah(ctx);
             }
             finish_action(ctx, GPIB_TERM_PHASE_INTERRUPTED, false);
             pp_sample(ctx, &snap, NULL); /* ATN steal may itself be IDY */
@@ -1677,7 +1850,7 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
             bool dev = ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_TX ||
                        ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_RX;
             if (!dev) {
-                gpib_ah_init(&ctx->line.ah);
+                reset_ah(ctx);
             }
             if (in_flight) {
                 a->last_byte_uncertain = true;
@@ -1700,11 +1873,10 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
             gpib_lineexec_drive_out(ctx, &req);
             break;
         }
-        if (ctx->line.idy_rounds == 0) {
-            /* First IDY round: stamp the physical start. */
-            ctx->line.idy_start_us = snap.now_us;
-        }
-        if ((snap.now_us - ctx->line.idy_start_us) <
+        /* Require one continuous observed IDY window. Re-drive after
+         * a missing readback, retaining the runaway bound. */
+        bool restart = !ctx->line.idy_rounds || !snap.atn || !snap.eoi;
+        if (restart || (snap.now_us - ctx->line.idy_start_us) <
                 (uint64_t)GPIB_CFG_T6_SETTLE_US) {
             if (ctx->line.idy_rounds >= 100000u) {
                 /* A07 (independent audit): the round cap guards a
@@ -1712,7 +1884,6 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
                  * settled T6 -- a frozen or dead port clock must fail
                  * the poll, never fabricate a successful PPR read. */
                 ctx->line.idy_rounds = 0;
-                apply_release(ctx);
                 finish_action(ctx, GPIB_TERM_FAULT, false);
                 break;
             }
@@ -1723,6 +1894,15 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
             sreq.ren = ctx->line.sc_ren;
             gpib_lineexec_drive_out(ctx, &sreq);
             ctx->line.idy_rounds++;
+            if (restart) {
+                /* Do not feed a pre-drive sample to a post-drive timer. */
+                if (ctx->line.ctrl.main == GPIB_C_CPWS)
+                    restart_hold(&ctx->line.ctrl, snap.now_us);
+                ctrl_fsm_step(ctx, &snap);
+                ctx->line.idy_start_us = ctx->port->now_us(ctx->port->user);
+                restart_hold(&ctx->line.ctrl, ctx->line.idy_start_us);
+                return;
+            }
             break;
         }
         /* Read the PPR byte: the DIO lines carry the wired-OR of all
@@ -1892,7 +2072,7 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
             ctx->line.rx_captured = 0;
             ctx->line.rx_eoi = false;
             ctx->line.rx_holdoff = 0;
-            gpib_ah_init(&ctx->line.ah);
+            reset_ah(ctx);
             ctx->line.seq = (uint8_t)GPIB_LSEQ_DATA_RX;
             ctx->line.we_drive_atn = false;
             apply_release(ctx);
@@ -1903,15 +2083,18 @@ void gpib_lineexec_step(struct gpib_context *ctx) {
         if (snap.atn && !ctx->line.we_drive_atn) {
             bool dev = ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_TX ||
                        ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_RX;
+            bool ambiguous = dev && snap.dav && ctx->line.ah.state == GPIB_AH_ACRS;
+            if (ambiguous) a->last_byte_uncertain = true;
+            MON_CAPTURE(ctx, GPIB_TERM_PHASE_INTERRUPTED, GPIB_FAULT_NONE, -1);
             if (!dev) {
-                gpib_ah_init(&ctx->line.ah);
+                reset_ah(ctx);
             }
-            if (dev && snap.dav && ctx->line.ah.state == GPIB_AH_ACRS) {
+            if (ambiguous) {
                 /* 2.12.5: tca mid-byte is ambiguous. If DAV and ATN
                  * arrived together, drain the cycle without decoding
                  * its DIO again as a command on the next sample. */
-                a->last_byte_uncertain = true;
                 ctx->line.ah.state = GPIB_AH_AWNS;
+                MON_EDGE(ctx, AH, line.ah.state, GPIB_WHY_RX_DRAIN);
             }
             /* External controller stole the bus mid-data: P1 yield with
              * the confirmed prefix. NOTE: unlike DATA_TX, the acceptor's

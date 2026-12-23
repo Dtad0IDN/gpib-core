@@ -1,0 +1,67 @@
+G1 epoch=1 us=0 seq=0 lost=0 ev=INIT a=0 b=0 c=1
+G1 epoch=1 us=0 seq=1 lost=0 ev=START a=0 b=0 c=0
+G1 epoch=1 us=1 seq=2 lost=0 ev=FSM phase=IDLE sh=SIDS ah=AIDS ctrl=CIDS t=0 l=0 sr=0
+G1 epoch=1 us=1 seq=3 lost=0 ev=EDGE fsm=C from=CIDS to=CADS cause=IFC dwell_us=1
+G1 epoch=1 us=1 seq=4 lost=0 ev=EDGE fsm=C_SC from=SNAS to=SACS cause=SYSTEM_ON dwell_us=1
+G1 epoch=1 us=1 seq=5 lost=0 ev=EDGE fsm=C_IFC from=SIIS to=SIAS cause=SIC dwell_us=1
+G1 epoch=1 us=1 seq=6 lost=0 ev=EDGE fsm=C_REN from=SRIS to=SRNS cause=SRE_OFF dwell_us=1
+G1 epoch=1 us=2 seq=7 lost=0 ev=FSM phase=IDLE sh=SIDS ah=AIDS ctrl=CADS t=0 l=0 sr=0
+G1 epoch=1 us=103 seq=8 lost=0 ev=EDGE fsm=C_IFC from=SIAS to=SINS cause=T8 dwell_us=102
+G1 epoch=1 us=105 seq=9 lost=0 ev=EDGE fsm=C from=CADS to=CACS cause=ATN_OFF dwell_us=104
+G1 epoch=1 us=106 seq=10 lost=0 ev=FSM phase=IDLE sh=SIDS ah=AIDS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=107 seq=11 lost=0 ev=EDGE fsm=AH from=AIDS to=ANRS cause=ADDRESSED dwell_us=107
+G1 epoch=1 us=108 seq=12 lost=0 ev=FSM phase=IDLE sh=SIDS ah=ANRS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=108 seq=13 lost=0 ev=EDGE fsm=AH from=ANRS to=ACRS cause=READY dwell_us=1
+G1 epoch=1 us=109 seq=14 lost=0 ev=FSM phase=IDLE sh=SIDS ah=ACRS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=140 seq=15 lost=0 ev=SUBMIT a=0 b=0 c=0
+G1 epoch=1 us=140 seq=16 lost=0 ev=PUBLISH a=1 b=0 c=0
+G1 epoch=1 us=140 seq=17 lost=0 ev=EDGE fsm=AH from=ACRS to=AIDS cause=RESET dwell_us=32
+G1 epoch=1 us=140 seq=18 lost=0 ev=ACCEPT a=1 b=0 c=0
+G1 epoch=1 us=141 seq=19 lost=0 ev=FSM phase=CMD sh=SIDS ah=AIDS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=141 seq=20 lost=0 ev=EDGE fsm=SH from=SIDS to=SGNS cause=SOURCE_ACTIVE dwell_us=141
+G1 epoch=1 us=142 seq=21 lost=0 ev=FSM phase=CMD sh=SGNS ah=AIDS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=142 seq=22 lost=0 ev=EDGE fsm=SH from=SGNS to=SDYS cause=NEW_BYTE dwell_us=1
+G1 epoch=1 us=143 seq=23 lost=0 ev=FSM phase=CMD sh=SDYS ah=AIDS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=145 seq=24 lost=0 ev=EDGE fsm=SH from=SDYS to=STRS cause=T1_RFD dwell_us=3
+G1 epoch=1 us=146 seq=25 lost=0 ev=FSM phase=CMD sh=STRS ah=AIDS ctrl=CACS t=0 l=0 sr=0
+G1 epoch=1 us=147 seq=26 lost=0 ev=EDGE fsm=SH from=STRS to=SWNS cause=DAC dwell_us=2
+G1 epoch=1 us=147 seq=27 lost=0 ev=EDGE fsm=T from=TIDS to=TADS cause=MTA dwell_us=147
+G1 epoch=1 us=148 seq=28 lost=0 ev=FSM phase=CMD sh=SWNS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=148 seq=29 lost=0 ev=EDGE fsm=SH from=SWNS to=SGNS cause=NBA_CLEAR dwell_us=1
+G1 epoch=1 us=149 seq=30 lost=0 ev=FSM phase=CMD sh=SGNS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=149 seq=31 lost=0 ev=EDGE fsm=SH from=SGNS to=SDYS cause=NEW_BYTE dwell_us=1
+G1 epoch=1 us=150 seq=32 lost=0 ev=FSM phase=CMD sh=SDYS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=152 seq=33 lost=0 ev=EDGE fsm=SH from=SDYS to=STRS cause=T1_RFD dwell_us=3
+G1 epoch=1 us=153 seq=34 lost=0 ev=FSM phase=CMD sh=STRS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=154 seq=35 lost=0 ev=EDGE fsm=SH from=STRS to=SWNS cause=DAC dwell_us=2
+G1 epoch=1 us=155 seq=36 lost=0 ev=FSM phase=CMD sh=SWNS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=155 seq=37 lost=0 ev=EDGE fsm=SH from=SWNS to=SGNS cause=NBA_CLEAR dwell_us=1
+G1 epoch=1 us=156 seq=38 lost=0 ev=FSM phase=CMD sh=SGNS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=156 seq=39 lost=0 ev=EDGE fsm=SH from=SGNS to=SDYS cause=NEW_BYTE dwell_us=1
+G1 epoch=1 us=157 seq=40 lost=0 ev=FSM phase=CMD sh=SDYS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=159 seq=41 lost=0 ev=EDGE fsm=SH from=SDYS to=STRS cause=T1_RFD dwell_us=3
+G1 epoch=1 us=160 seq=42 lost=0 ev=FSM phase=CMD sh=STRS ah=AIDS ctrl=CACS t=1 l=0 sr=0
+G1 epoch=1 us=161 seq=43 lost=0 ev=EDGE fsm=SH from=STRS to=SWNS cause=DAC dwell_us=2
+G1 epoch=1 us=161 seq=44 lost=0 ev=EDGE fsm=SH from=SWNS to=SIDS cause=RESET dwell_us=0
+G1 epoch=1 us=161 seq=45 lost=0 ev=EDGE fsm=C from=CACS to=CSBS cause=GTS dwell_us=56
+G1 epoch=1 us=162 seq=46 lost=0 ev=FSM phase=DATA_TX sh=SIDS ah=AIDS ctrl=CSBS t=1 l=0 sr=0
+G1 epoch=1 us=162 seq=47 lost=0 ev=EDGE fsm=T from=TADS to=TACS cause=ATN_OFF dwell_us=15
+G1 epoch=1 us=162 seq=48 lost=0 ev=EDGE fsm=SH from=SIDS to=SGNS cause=SOURCE_ACTIVE dwell_us=1
+G1 epoch=1 us=163 seq=49 lost=0 ev=FSM phase=DATA_TX sh=SGNS ah=AIDS ctrl=CSBS t=2 l=0 sr=0
+G1 epoch=1 us=163 seq=50 lost=0 ev=EDGE fsm=SH from=SGNS to=SDYS cause=NEW_BYTE dwell_us=1
+G1 epoch=1 us=164 seq=51 lost=0 ev=FSM phase=DATA_TX sh=SDYS ah=AIDS ctrl=CSBS t=2 l=0 sr=0
+G1 epoch=1 us=213 seq=52 lost=0 ev=STALL action=1 wait=NRFD quiet_us=50
+G1 epoch=1 us=440 ev=SNAPSHOT id=1 reason=TIMEOUT fault=0 slot=0 gen=0 action=1 phase=DATA_TX sh=SDYS ah=AIDS ctrl=CSBS wait=NRFD quiet_us=277 bytes=0 uncertain=0 lines=6 drive=0 failed=0
+G1 epoch=1 us=440 seq=53 lost=0 ev=DEADLINE_EXPIRE a=1 b=0 c=0
+G1 epoch=1 us=440 seq=54 lost=0 ev=ACCOUNT a=0 b=1 c=7
+G1 epoch=1 us=440 seq=55 lost=0 ev=RESULT slot=0 gen=0 status=0 reason=TIMEOUT visa_hint=VI_ERROR_TMO code=0xBFFF0015
+G1 epoch=1 us=441 seq=56 lost=0 ev=FSM phase=IDLE sh=SDYS ah=AIDS ctrl=CSBS t=2 l=0 sr=0
+G1 epoch=1 us=441 seq=57 lost=0 ev=EDGE fsm=T from=TACS to=TADS cause=ATN_ON dwell_us=279
+G1 epoch=1 us=441 seq=58 lost=0 ev=EDGE fsm=AH from=AIDS to=ANRS cause=ADDRESSED dwell_us=301
+G1 epoch=1 us=441 seq=59 lost=0 ev=EDGE fsm=C from=CSBS to=CSWS cause=TCA dwell_us=280
+G1 epoch=1 us=442 seq=60 lost=0 ev=FSM phase=IDLE sh=SDYS ah=ANRS ctrl=CSWS t=1 l=0 sr=0
+G1 epoch=1 us=442 seq=61 lost=0 ev=EDGE fsm=AH from=ANRS to=ACRS cause=READY dwell_us=1
+G1 epoch=1 us=442 seq=62 lost=0 ev=EDGE fsm=C from=CSWS to=CAWS cause=TADS dwell_us=1
+G1 epoch=1 us=443 seq=63 lost=0 ev=FSM phase=IDLE sh=SDYS ah=ACRS ctrl=CAWS t=1 l=0 sr=0
+G1 epoch=1 us=445 seq=64 lost=0 ev=EDGE fsm=C from=CAWS to=CACS cause=T9 dwell_us=3
+G1 epoch=1 us=446 seq=65 lost=0 ev=FSM phase=IDLE sh=SDYS ah=ACRS ctrl=CACS t=1 l=0 sr=0

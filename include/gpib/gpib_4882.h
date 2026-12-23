@@ -2,7 +2,7 @@
  * @file gpib_4882.h
  * @brief IEEE 488.2 Module E helper: common-command status model.
  *
- * IEEE 488.2-1992 sections 10-12. Mandatory common headers plus the
+ * IEEE 488.2-1992 sections 10-13. Mandatory common headers plus the
  * conditional PP1, DT1 and non-C0 groups. See docs/IEEE488_2_12_RU.md for synchronization.
  */
 #ifndef GPIB_4882_H
@@ -93,6 +93,40 @@ typedef enum gpib_4882_read {
 /* The continuation after a suspended final unit can be limit + 1. */
 typedef uint16_t gpib_4882_length_t;
 
+/* Diagnostic positions are zero-based offsets into the retained command
+ * buffer, not bus byte numbers. UINT16_MAX means no applicable offset. */
+struct gpib_context;
+typedef struct gpib_4882_error {
+    uint32_t message;
+    uint16_t offset;
+    int16_t code;
+} gpib_4882_error_t;
+
+typedef struct gpib_4882_counts {
+    uint32_t messages, units, suppressed, input_overruns, output_overruns;
+    uint32_t responses, consumed, discarded, rejected_confirms;
+    uint32_t errors, lost_errors, fifo_rejects, waits, resumes;
+    uint16_t peak_input, peak_output; /* output includes NL */
+    uint8_t peak_errors;
+} gpib_4882_counts_t;
+
+typedef struct gpib_4882_source_report {
+    uint16_t count, capacity, condition, events, enable;
+    uint8_t summary;
+    bool queue;
+} gpib_4882_source_report_t;
+
+typedef struct gpib_4882_report {
+    gpib_4882_counts_t counts;
+    gpib_4882_error_t last_error;
+    gpib_4882_source_report_t sources[5]; /* summaries only, no FIFO payloads */
+    uint8_t source_count;
+    uint32_t message, block_left;
+    uint16_t input, output, confirmed, remaining, resume_at, pre;
+    uint8_t framing, waiting, errors, esr, ese, sre, stb, enabled;
+    bool suppressed, overflow, available, mss, reqt, ist, opc, pending, dirty;
+} gpib_4882_report_t;
+
 typedef struct gpib_4882 {
     gpib_4882_sync_t *sync;
     gpib_4882_source_t *sources;
@@ -131,7 +165,38 @@ typedef struct gpib_4882 {
     bool controller_capable; /* defaults to the compiled role */
     bool pcb_valid;
     gpib_address_t pcb;
+    /* Private section 13 state. Reuse IDN in place, no second text buffer. */
+    struct {
+        uint8_t phase, field, pos, primary, dab;
+        bool first, rsv, end;
+    } aad;
+#if GPIB_CFG_DIAG_LEVEL > 0 || GPIB_CFG_SCPI_QUERIES
+    struct {
+        gpib_4882_error_t fifo[GPIB_CFG_ERROR_DEPTH];
+        uint32_t message;
+        uint16_t offset;
+        uint8_t head, count;
+#if GPIB_CFG_DIAG_LEVEL > 0
+        gpib_4882_counts_t counts;
+        gpib_4882_error_t last;
+        struct gpib_context *owner;
+        void (*emit)(struct gpib_context *, uint16_t, uint16_t, uint16_t, uint32_t);
+        uint32_t registers;
+        uint16_t pre, flags;
+#endif
+    } diag;
+#endif
 } gpib_4882_t;
+
+/* Owner only. Non-destructive snapshot, independent of STB dirty notification.
+ * error_peek indexes from the oldest item. Only pop and the optional SCPI
+ * error query remove one entry. *CLS clears the FIFO, preserving statistics. */
+gpib_status_t gpib_4882_diag(const gpib_4882_t *m, gpib_4882_report_t *out);
+gpib_status_t gpib_4882_error_peek(const gpib_4882_t *m, size_t index, gpib_4882_error_t *out);
+gpib_status_t gpib_4882_error_pop(gpib_4882_t *m, gpib_4882_error_t *out);
+/* Application error: negative SCPI classes -100..-499 or positive
+ * device-specific code. -350 is reserved for FIFO overflow. Updates ESR even if diagnostic storage is off. */
+gpib_status_t gpib_4882_report_error(gpib_4882_t *m, int16_t code);
 
 /* Bind once after init, retaining all storage until the next init.
  * condition/enqueue report local hardware state, never raw event writes.
@@ -166,6 +231,15 @@ bool gpib_4882_test_done(gpib_4882_t *m, uint32_t token, int32_t result);
 void gpib_4882_set_conditions(gpib_4882_t *m, uint8_t conditions);
 bool gpib_4882_ist(const gpib_4882_t *m);
 struct gpib_context;
+/* Integrated profiles. Bind a fresh module between gpib_init and
+ * gpib_start on a non-SC line port. Keep it exclusive until deinit.
+ * The core owns DAB input and Device Clear. Do not replay CLEAR or
+ * feed DABs, or use DEV_RX. The owner handles GET and publishes status.
+ * DEV_TX is response traffic: a clear cancels outstanding responses.
+ * Still ACK all terminal records. See docs/IEEE488_2_4_5_RU.md. */
+gpib_status_t gpib_4882_bind_device(struct gpib_context *ctx, gpib_4882_t *m);
+/* Same ownership, plus the optional *DLF + *AAD pair (section 13). */
+gpib_status_t gpib_4882_bind_autoaddr(struct gpib_context *ctx, gpib_4882_t *m);
 /* One owner and one target context. Successful publication consumes
  * reqt, independently of the stb_dirty notification. Publish after
  * every operation that may change status. Do not mix with manual rsv. */

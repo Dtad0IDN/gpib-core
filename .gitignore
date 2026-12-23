@@ -1,6 +1,8 @@
 build/
 doc/
 tools/
-tests/
+tests/*
+!tests/*.c
+!tests/*.h
 build.ps1
 Doxyfile

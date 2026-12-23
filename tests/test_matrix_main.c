@@ -59,7 +59,7 @@ static void mandatory_common(void) {
     CHECK(gpib_query_status(&ctx, &info) == GPIB_OK);
     CHECK(info.lifecycle == GPIB_LC_RUNNING);
     CHECK(gpib_trace_query(&ctx, &ti) == GPIB_OK);
-#if GPIB_CFG_TRACE_EVENTS > 0
+#if GPIB_CFG_DIAG_LEVEL >= 2
     CHECK(ti.count > 0);
 #else
     CHECK(ti.count == 0 && ti.dropped == 0);

@@ -1,0 +1,20 @@
+G1 epoch=1 us=0 seq=0 lost=0 ev=INIT a=0 b=0 c=1
+G1 epoch=1 us=0 seq=1 lost=0 ev=MSG_REG esr=128 ese=0 sre=0 stb=0 pre=0 mss=0 reqt=0 ist=0 opc=0
+G1 epoch=1 us=0 seq=2 lost=0 ev=START a=0 b=0 c=0
+G1 epoch=1 us=216 seq=3 lost=0 ev=MSG_IN msg=1 bytes=29 suppressed=0
+G1 epoch=1 us=216 seq=4 lost=0 ev=MSG_UNIT msg=1 offset=0 header=*CLS
+G1 epoch=1 us=216 seq=5 lost=0 ev=MSG_REG esr=0 ese=0 sre=0 stb=0 pre=0 mss=0 reqt=0 ist=0 opc=0
+G1 epoch=1 us=216 seq=6 lost=0 ev=MSG_UNIT msg=1 offset=5 header=*ESE
+G1 epoch=1 us=216 seq=7 lost=0 ev=MSG_REG esr=0 ese=16 sre=0 stb=0 pre=0 mss=0 reqt=0 ist=0 opc=0
+G1 epoch=1 us=216 seq=8 lost=0 ev=MSG_UNIT msg=1 offset=13 header=*SRE
+G1 epoch=1 us=216 seq=9 lost=0 ev=MSG_REG esr=0 ese=16 sre=32 stb=0 pre=0 mss=0 reqt=0 ist=0 opc=0
+G1 epoch=1 us=216 seq=10 lost=0 ev=MSG_UNIT msg=1 offset=21 header=*ESE
+G1 epoch=1 us=216 seq=11 lost=0 ev=SCPI_ERROR msg=1 code=-222 offset=21
+G1 epoch=1 us=216 seq=12 lost=0 ev=MSG_REG esr=16 ese=16 sre=32 stb=32 pre=0 mss=1 reqt=1 ist=0 opc=0
+G1 epoch=1 us=258 seq=13 lost=0 ev=MSG_IN msg=2 bytes=5 suppressed=0
+G1 epoch=1 us=258 seq=14 lost=0 ev=MSG_UNIT msg=2 offset=0 header=*ESR?
+G1 epoch=1 us=258 seq=15 lost=0 ev=MSG_REG esr=0 ese=16 sre=32 stb=16 pre=0 mss=0 reqt=0 ist=0 opc=0
+G1 epoch=1 us=258 seq=16 lost=0 ev=MSG_OUT op=READY wire=3 sent=0
+G1 epoch=1 us=259 seq=17 lost=0 ev=MSG_OUT op=PROGRESS wire=3 sent=1
+G1 epoch=1 us=259 seq=18 lost=0 ev=MSG_OUT op=DONE wire=3 sent=3
+G1 epoch=1 us=259 seq=19 lost=0 ev=MSG_REG esr=0 ese=16 sre=32 stb=0 pre=0 mss=0 reqt=0 ist=0 opc=0

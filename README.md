@@ -6,10 +6,14 @@ Portable IEEE 488.1/488.2 (GPIB) protocol core for MCU targets.
 
 **[Quickstart (EN)](QUICKSTART.md) | [Quickstart (RU)](QUICKSTART_RU.md)**
 
-- **Language:** C11, zero heap, single static context (1672/944 bytes full/min)
+- **Language:** C11, zero heap, single static context (2200/1328 bytes full/min)
 - **Roles:** Controller and Device from one codebase (`GPIB_CFG_ROLE`)
 - **Standards:** IEEE 488.1-1987 (all interface functions) + IEEE 488.2-1992 (controller protocols, module E helper)
-- **Verification:** 830 338 checks, 0 failures; independent wire oracle + chaos stress + mutation-tested regressions
+- **Verification:** 877 427 checks, 0 failures; independent wire oracle + chaos stress + mutation-tested regressions
+
+[FSM diagnostics and first-failure snapshots (RU)](docs/GPIB_MONITOR_RU.md) · [R27 resource diagnostics and ACK tracking (RU)](docs/GPIB_RESOURCES_RU.md)
+
+[Role and profile settings](include/gpib/gpib_config.h) · [R28. IEEE 488.2 diagnostics and SCPI errors (RU)](docs/GPIB_4882_DIAG_RU.md)
 
 ## Quick start
 
@@ -21,18 +25,18 @@ Seven binaries, all must exit 0:
 
 | Binary | Checks | Purpose |
 |---|---|---|
-| `test_s1` | 612 544 | Controller-role: 39 suites (lifecycle, ledger, FSMs, E2E, oracle, chaos stress) |
-| `test_device` | 217 617 | Device-role E2E against a simulated controller |
+| `test_s1` | 644 041 | Controller-role: 48 suites (lifecycle, ledger, FSMs, E2E, oracle, chaos stress) |
+| `test_device` | 233 209 | Device-role E2E against a simulated controller |
 | `matrix_c/d_full/min` | 2 × 35 + 2 × 33 | Role x profile CI matrix with RAM report |
 | `test_bigcfg` | 41 | Compile-time border configuration |
 
 Single suite: `build\test_s1.exe --suite oracle` (or `stress`, `lineexec`, etc.)
 
-[SH/AH test matrix (Russian)](docs/IEEE488_SH_AH_RU.md) · [T, TE, L and LE test matrix (Russian)](docs/IEEE488_T_TE_L_LE_RU.md) · [SR, RL, DC and DT test matrix (Russian)](docs/IEEE488_SR_RL_DC_DT_RU.md) · [PP test matrix (Russian)](docs/IEEE488_PP_RU.md) · [Controller test matrix (Russian)](docs/IEEE488_C_RU.md) · [Asynchronous events (Russian)](docs/IEEE488_ASYNC_RU.md) · [IEEE 488.2 §16 (Russian)](docs/IEEE488_2_16_RU.md) · [IEEE 488.2 §17 (Russian)](docs/IEEE488_2_17_RU.md) · [IEEE 488.2 §§6–9 (Russian)](docs/IEEE488_2_6_9_RU.md) · [IEEE 488.2 §10 (Russian)](docs/IEEE488_2_10_RU.md) · [IEEE 488.2 §11 (Russian)](docs/IEEE488_2_11_RU.md) · [IEEE 488.2 §12 (Russian)](docs/IEEE488_2_12_RU.md) · [IEEE 488.1 §2.13 and 4 KiB buffers (Russian)](docs/IEEE488_1_2_13_RU.md) · [C6 → C5, tcs, 1/4 KiB](docs/IEEE488_C5_RU.md)
+[SH/AH test matrix (Russian)](docs/IEEE488_SH_AH_RU.md) · [T, TE, L and LE test matrix (Russian)](docs/IEEE488_T_TE_L_LE_RU.md) · [SR, RL, DC and DT test matrix (Russian)](docs/IEEE488_SR_RL_DC_DT_RU.md) · [PP test matrix (Russian)](docs/IEEE488_PP_RU.md) · [Controller test matrix (Russian)](docs/IEEE488_C_RU.md) · [Asynchronous events (Russian)](docs/IEEE488_ASYNC_RU.md) · [IEEE 488.2 §16 (Russian)](docs/IEEE488_2_16_RU.md) · [IEEE 488.2 §17 (Russian)](docs/IEEE488_2_17_RU.md) · [IEEE 488.2 §§6–9 (Russian)](docs/IEEE488_2_6_9_RU.md) · [IEEE 488.2 §10 (Russian)](docs/IEEE488_2_10_RU.md) · [IEEE 488.2 §11 (Russian)](docs/IEEE488_2_11_RU.md) · [IEEE 488.2 §12 (Russian)](docs/IEEE488_2_12_RU.md) · [IEEE 488.1 §2.13 and 4 KiB buffers (Russian)](docs/IEEE488_1_2_13_RU.md) · [C6 → C5, tcs, 1/4 KiB](docs/IEEE488_C5_RU.md) · [IEEE 488.1 §3.8, T1–T10](docs/IEEE488_1_TIMING_RU.md) · [IEEE 488.2 §13](docs/IEEE488_2_13_RU.md) · [IEEE 488.2 §§14–15](docs/IEEE488_2_14_15_RU.md) · [IEEE 488.2 §§4–5](docs/IEEE488_2_4_5_RU.md) · [IEEE 488.2 Annex D](docs/IEEE488_2_ANNEX_D_RU.md) · [Endurance](docs/GPIB_STRESS_RU.md)
 
-Module E defaults to two 1024-byte buffers. Define `GPIB_CFG_4882_4K` across the build for two 4096-byte buffers. This leaves borrowed GPIB payloads and the ATN command limit unchanged. With the larger buffers `test_s1` runs 622,199 checks and `test_device` runs 227,272.
+Module E defaults to two 1024-byte buffers. Define `GPIB_CFG_4882_4K` across the build for two 4096-byte buffers. This leaves borrowed GPIB payloads and the ATN command limit unchanged. Check totals depend on the active buffer and diagnostic profiles.
 
-In line mode a command following a receive automatically uses synchronous takeover. Use `gpib_take_control_sync()` for ATN without a command byte. Clean and rebuild the application and core when upgrading from revision 17. The default `gpib_4882_t` now occupies 2180 bytes on Cortex-M4.
+In line mode a command following a receive automatically uses synchronous takeover. Use `gpib_take_control_sync()` for ATN without a command byte. Clean and rebuild the application and core when upgrading to revision 24. The default `gpib_4882_t` now occupies 2188 bytes on Cortex-M4.
 
 Linux/CMake: `cmake -S . -B build && cmake --build build && ctest`
 
@@ -73,13 +77,13 @@ the five callbacks; the core is platform-independent C11.
 | `include/gpib/gpib.h` | Public API (Doxygen) |
 | `include/gpib/gpib_port.h` | Port contract + G1-G5 guarantees |
 | `include/gpib/gpib_types.h` | Status codes, enums, handles, results |
-| `include/gpib/gpib_cfg.h` | Compile-time knobs (role, sizes, timings) |
+| `include/gpib/gpib_config.h` | Compile-time knobs (role, sizes, timings) |
 | `include/gpib/gpib_proto.h` | FSM types + encode helpers |
 | `include/gpib/gpib_storage.h` | Context layout + fingerprint |
 | `include/gpib/gpib_4882.h` | Module E helper API |
 | `src/` | 11 implementation files (see @file docs) |
 | `include/gpib/gpib_4882_codec.h` | Strings, blocks and binary fields |
-| `tests/` | 39 suites, 45+ files |
+| `tests/` | 48 suites, 45+ files |
 | `docs/norms/` | Verified normative extracts |
 | `doc/html/` | Generated Doxygen documentation |
 
@@ -132,7 +136,7 @@ gpib_deinit(&ctx);
 ## Configuration for weak MCUs
 
 ```c
-/* In gpib_cfg.h or via -D flags: */
+/* In gpib_config.h or via -D flags: */
 #define GPIB_CFG_PROCESS_BUDGET 1     /* one exchange per process() call */
 #define GPIB_CFG_TRACE_EVENTS 0      /* disable trace: saves code + RAM */
 #define GPIB_CFG_MAX_OPERATIONS 2    /* 2 txn slots for simple device */
