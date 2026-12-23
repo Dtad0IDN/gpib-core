@@ -10,6 +10,9 @@
 #if GPIB_CFG_TRACE_EVENTS > 0
 
 static uint32_t group(uint16_t kind) {
+#if GPIB_API_ENABLED
+    if (kind >= GPIB_TRC_API_CONNECT && kind <= GPIB_TRC_API_LATE) return GPIB_DIAG_API;
+#endif
     switch (kind) {
     case GPIB_TRC_PUBLISH: case GPIB_TRC_ACCEPT: case GPIB_TRC_COMPLETE:
     case GPIB_TRC_ACCOUNT: case GPIB_TRC_DEADLINE_EXPIRE: return GPIB_DIAG_EXEC;
@@ -65,6 +68,10 @@ static void write_record(struct gpib_context *ctx, uint16_t kind, uint16_t a,
         if (!b) return;
         break;
     case GPIB_TRC_SCPI_ERROR: case GPIB_TRC_SCPI_OVERFLOW: case GPIB_TRC_MSG_REJECT:
+#if GPIB_API_ENABLED
+    case GPIB_TRC_API_FAIL: case GPIB_TRC_API_REJECT:
+    case GPIB_TRC_API_DROP: case GPIB_TRC_API_LATE:
+#endif
     case GPIB_TRC_FAULT: case GPIB_TRC_EMERGENCY: case GPIB_TRC_QUARANTINE:
     case GPIB_TRC_STALE_DROP: case GPIB_TRC_DEADLINE_EXPIRE:
     case GPIB_TRC_SAMPLE_FAILED: case GPIB_TRC_NOT_CIC: break;

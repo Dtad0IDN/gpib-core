@@ -37,13 +37,15 @@ endif()
 if(NOT GPIB_ROLE MATCHES "^(CONTROLLER|DEVICE)$")
     message(FATAL_ERROR "Unknown GPIB_ROLE")
 endif()
-foreach(key GPIB_CFG_SCPI_QUERIES GPIB_CFG_ERROR_DEPTH GPIB_CFG_MESSAGE_BYTES)
+foreach(key GPIB_CFG_API GPIB_CFG_API_CLIENTS GPIB_CFG_API_SESSIONS GPIB_CFG_API_REQUESTS GPIB_CFG_API_EVENTS GPIB_CFG_API_DATA_BYTES
+            GPIB_CFG_SCPI_QUERIES GPIB_CFG_ERROR_DEPTH GPIB_CFG_MESSAGE_BYTES)
     if(NOT "${${key}}" STREQUAL "" AND NOT "${${key}}" MATCHES "^(0|[1-9][0-9]*)$")
         message(FATAL_ERROR "Invalid ${key}")
     endif()
 endforeach()
 
 set(GPIB_CORE_SRCS
+    src/api.c
     src/core.c
     src/submit.c
     src/results.c
@@ -83,6 +85,7 @@ endif()
 # to link or silently skips the controller paths. Gate it.
 if(GPIB_ROLE STREQUAL "CONTROLLER")
 add_executable(test_s1
+    tests/test_api.c
     tests/test_main.c
     tests/test_addr.c
     tests/test_lifecycle.c
@@ -139,6 +142,9 @@ add_executable(test_s1
     tests/mock_bus.c)
 target_include_directories(test_s1 PRIVATE tests)
 target_link_libraries(test_s1 PRIVATE gpibcore)
+add_executable(api_demo EXCLUDE_FROM_ALL examples/api_controller.c tests/oracle_peer.c tests/vbus.c)
+target_include_directories(api_demo PRIVATE tests)
+target_link_libraries(api_demo PRIVATE gpibcore)
 if(NOT MSVC)
     target_compile_options(test_s1 PRIVATE
         -Wall -Wextra -Wpedantic -Werror -Wshadow -Wundef)
@@ -228,6 +234,8 @@ if(GPIB_ROLE STREQUAL "CONTROLLER")
 # (--suite selects one suite; a numeric argument would run the first N
 # and reintroduce masking by earlier failures).
 add_test(NAME trace COMMAND test_s1 --suite trace)
+add_test(NAME api COMMAND test_s1 --suite api)
+set_tests_properties(api PROPERTIES SKIP_REGULAR_EXPRESSION "disabled by configuration")
 add_test(NAME msgdiag COMMAND test_s1 --suite msgdiag)
 add_test(NAME resources COMMAND test_s1 --suite resources)
 add_test(NAME monitor COMMAND test_s1 --suite monitor)
@@ -273,7 +281,8 @@ foreach(tgt gpibcore test_device matrix_c_full matrix_c_min matrix_d_full matrix
     if(NOT GPIB_PROFILE STREQUAL "CONFIG")
         target_compile_definitions(${tgt} PUBLIC GPIB_CFG_PROFILE=GPIB_PROFILE_${GPIB_PROFILE})
     endif()
-    foreach(key GPIB_CFG_SCPI_QUERIES GPIB_CFG_ERROR_DEPTH GPIB_CFG_MESSAGE_BYTES)
+    foreach(key GPIB_CFG_API GPIB_CFG_API_CLIENTS GPIB_CFG_API_SESSIONS GPIB_CFG_API_REQUESTS GPIB_CFG_API_EVENTS GPIB_CFG_API_DATA_BYTES
+            GPIB_CFG_SCPI_QUERIES GPIB_CFG_ERROR_DEPTH GPIB_CFG_MESSAGE_BYTES)
         if(NOT "${${key}}" STREQUAL "")
             target_compile_definitions(${tgt} PUBLIC ${key}=${${key}})
         endif()

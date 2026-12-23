@@ -21,7 +21,8 @@ enum {
     GPIB_DIAG_RESOURCES = 256u,
     GPIB_DIAG_MESSAGES = 512u,
     GPIB_DIAG_STATUS = 1024u,
-    GPIB_DIAG_SCPI = 2048u
+    GPIB_DIAG_SCPI = 2048u,
+    GPIB_DIAG_API = 4096u
 };
 
 /* Diagnostic IDs are independent of the protocol state values. */

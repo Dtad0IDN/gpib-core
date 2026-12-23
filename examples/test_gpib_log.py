@@ -42,6 +42,18 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(events["ACK_WAIT"]["us"] - events["BLOCK_READY"]["us"], 1000000)
         self.assertEqual(events["ACK_REJECT"]["gen"], events["BLOCK_HOLD"]["gen"])
 
+    def test_api_query(self):
+        sample = Path(__file__).with_name("api_query.txt")
+        frames = [gpib_log.parse(line) for line in sample.read_bytes().splitlines()]
+        self.assertEqual([f["req"] for f in frames if f["ev"] == "API_OWNER"], [4, 5])
+        self.assertEqual([f["req"] for f in frames if f["ev"] == "API_RELEASE"], [4, 5])
+        failure, = [f for f in frames if f["ev"] == "API_FAIL"]
+        self.assertEqual((failure["req"], failure["reason"]), (5, "TIMEOUT"))
+        self.assertEqual(failure["visa_hint_name"], "VI_ERROR_TMO")
+        self.assertNotIn("visa_status", failure)
+        snapshot, = [f for f in frames if f["ev"] == "SNAPSHOT"]
+        self.assertEqual(snapshot["wait"], "DAV")
+
     def test_module_error(self):
         sample = Path(__file__).with_name("module_error.txt")
         frames = [gpib_log.parse(line) for line in sample.read_bytes().splitlines()]

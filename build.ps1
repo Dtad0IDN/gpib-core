@@ -6,6 +6,7 @@
 #                - the 4-configuration CI matrix (role x profile) with the
 #                  mandatory-subset parity test and the G-MEM RAM report.
 param([switch]$Messages4K,
+      [ValidateRange(0,1)][int]$Api,
       [ValidateSet('CONFIG','STANDARD','COMPACT','H743')][string]$Profile = 'CONFIG',
       [ValidateRange(0,5)][int]$DiagLevel,
       [ValidateRange(0,65535)][int]$TraceEvents,
@@ -14,8 +15,9 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 New-Item -ItemType Directory -Force -Path build | Out-Null
 
-$src = @('src\core.c','src\submit.c','src\results.c','src\ledger.c','src\executor.c','src\trace.c','src\diag.c','src\monitor.c','src\resources.c','src\proto.c','src\lineexec.c','src\mod4882.c','src\message_diag.c','src\autoaddr.c','src\codec4882.c','src\protocols.c','src\epoch.c','src\port_null.c')
+$src = @('src\api.c','src\core.c','src\submit.c','src\results.c','src\ledger.c','src\executor.c','src\trace.c','src\diag.c','src\monitor.c','src\resources.c','src\proto.c','src\lineexec.c','src\mod4882.c','src\message_diag.c','src\autoaddr.c','src\codec4882.c','src\protocols.c','src\epoch.c','src\port_null.c')
 $warn = @('-std=c11','-O2','-Wall','-Wextra','-Wpedantic','-Werror','-Wshadow','-Wundef','-Iinclude')
+if ($PSBoundParameters.ContainsKey('Api')) { $warn += "-DGPIB_CFG_API=$Api" }
 if ($Messages4K) { $warn += '-DGPIB_CFG_4882_4K' }
 if ($Profile -ne 'CONFIG') { $warn += "-DGPIB_CFG_PROFILE=GPIB_PROFILE_$($Profile.ToUpperInvariant())" }
 if ($PSBoundParameters.ContainsKey('DiagLevel')) { $warn += "-DGPIB_CFG_DIAG_LEVEL=$DiagLevel" }
@@ -28,7 +30,7 @@ if ($PSBoundParameters.ContainsKey('TraceEvents')) { $warn += "-DGPIB_CFG_TRACE_
 
 # Controller-role full suite
 gcc $controller @warn @src `
-    tests\test_main.c tests\test_addr.c tests\test_lifecycle.c tests\test_ledger.c tests\test_txn.c `
+    tests\test_api.c tests\test_main.c tests\test_addr.c tests\test_lifecycle.c tests\test_ledger.c tests\test_txn.c `
     tests\test_mbx.c tests\test_emergency.c tests\test_stream.c tests\test_vbus.c tests\test_trace.c tests\test_resources.c tests\test_deadline.c `
     tests\test_interleave.c tests\test_litmus.c tests\test_proto.c tests\test_linesim.c tests\test_lineexec.c tests\test_tlc.c tests\test_spoll.c tests\test_devmode.c tests\test_dualcore.c tests\test_rldcdt.c tests\test_m4882.c tests\test_s2oracle.c tests\test_handshake.c tests\test_addressing.c tests\test_service.c tests\test_parallel_poll.c tests\test_controller.c tests\test_timing.c tests\test_section16.c tests\test_section17.c tests\test_compliance.c tests\test_messages.c tests\test_common.c tests\test_async.c tests\test_status.c tests\test_sync.c tests\test_buffers.c tests\test_msgdiag.c tests\test_remote.c tests\test_autoaddr.c tests\test_device_profile.c tests\test_reset.c tests\test_endurance.c tests\test_optfeatures.c tests\oracle_peer.c tests\test_oracle.c tests\test_stress.c `
     tests\mock_port.c tests\vbus.c tests\line_sim.c tests\mock_lines.c tests\mock_bus.c `
