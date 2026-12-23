@@ -16,6 +16,15 @@
 #define GPIB_ROLE_CONTROLLER 0
 #define GPIB_ROLE_DEVICE 1
 
+/* Define GPIB_CFG_4882_4K for every translation unit, including the
+ * application, to expand both Module E buffers. Default: 1 KiB each. */
+#ifdef GPIB_CFG_4882_4K
+#define GPIB_4882_BUFFER_SIZE 4096u
+#else
+#define GPIB_4882_BUFFER_SIZE 1024u
+#endif
+#define GPIB_4882_INPUT_LIMIT GPIB_4882_BUFFER_SIZE
+
 #ifndef GPIB_CFG_ROLE
 #define GPIB_CFG_ROLE GPIB_ROLE_CONTROLLER
 #endif
@@ -79,18 +88,20 @@
 #ifndef GPIB_CFG_T6_SETTLE_US
 #define GPIB_CFG_T6_SETTLE_US 12u
 #endif
+#if GPIB_CFG_T6_SETTLE_US < 2
+#error "IEEE 488.1 Table 39 requires T6 >= 2 us"
+#endif
 /* IFC pulse length and REN low-time (T8 family): the standard demands
  * STRICTLY MORE than 100 us (488.1 3.3 / 488.2 16.2.11, NAT4882 sre),
  * so the simulated hold is 101 us -- 100 exactly would be a boundary
  * violation. Real ports re-anchor both to their transceiver edges.
- * PORT CONTRACT NOTE (Rev7 §3): the core counts the REN-low window from
- * the instance's time zero -- valid because a freshly attached port has
- * held REN released (bus pull-ups) since wire power-up. A port whose
- * PHYSICAL REN driver outlives one core instance (deinit/init cycle on
- * a live bus, uptime-based epoch) must itself anchor the low window to
- * its own last-release edge and is allowed to delay the first sre. */
+ * The initial REN interval starts at gpib_start. A port must ensure
+ * REN is physically released by then or extend the interval itself. */
 #ifndef GPIB_CFG_T8_STRICT_US
 #define GPIB_CFG_T8_STRICT_US 101u
+#endif
+#if GPIB_CFG_T8_STRICT_US <= 100
+#error "IEEE 488.1 Table 39 requires T8 > 100 us"
 #endif
 
 /* FINDLSTN settle window (488.2 17.6.5): with ATN FALSE the controller

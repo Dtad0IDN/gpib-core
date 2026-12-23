@@ -32,43 +32,49 @@ static void log_cmd(oracle_peer_t *p, oracle_cmd_t c, uint8_t raw,
 static void handle_command(oracle_peer_t *p, uint8_t b) {
     /* Address ranges and fixed codes per the wire encoding. Any PRIMARY
      * command other than PPC closes the parallel-poll configure window. */
+    uint8_t raw = b;
+    b &= 0x7fu;
+    if (b < 0x60u && b != 0x05u) {
+        p->pp_window = false;
+    }
     if (b >= 0x20u && b <= 0x3Eu) {
         uint8_t arg = (uint8_t)(b - 0x20u);
-        p->listen = (arg == p->addr);
-        p->pp_window = false;
-        log_cmd(p, OC_MLA, b, arg);
+        if (arg == p->addr) {
+            p->listen = true;
+            p->talk = false;
+        } /* Additional listeners do not cancel earlier ones. */
+        log_cmd(p, OC_MLA, raw, arg);
     } else if (b == 0x3Fu) {
         p->listen = false;
-        p->pp_window = false;
-        log_cmd(p, OC_UNL, b, 0);
+        log_cmd(p, OC_UNL, raw, 0);
     } else if (b >= 0x40u && b <= 0x5Eu) {
         uint8_t arg = (uint8_t)(b - 0x40u);
         p->talk = (arg == p->addr);
-        p->pp_window = false;
-        log_cmd(p, OC_MTA, b, arg);
+        if (p->talk) {
+            p->listen = false;
+        }
+        log_cmd(p, OC_MTA, raw, arg);
     } else if (b == 0x5Fu) {
         p->talk = false;
-        p->pp_window = false;
-        log_cmd(p, OC_UNT, b, 0);
+        log_cmd(p, OC_UNT, raw, 0);
     } else if (b == 0x18u) {
         p->spe = true;
-        log_cmd(p, OC_SPE, b, 0);
+        log_cmd(p, OC_SPE, raw, 0);
     } else if (b == 0x19u) {
         p->spe = false;
         p->stb_sent = false; /* re-arm: the next SPE cycle may poll again */
-        log_cmd(p, OC_SPD, b, 0);
+        log_cmd(p, OC_SPD, raw, 0);
     } else if (b == 0x14u) {
         p->dcl_count++;
-        log_cmd(p, OC_DCL, b, 0);
+        log_cmd(p, OC_DCL, raw, 0);
     } else if (b == 0x05u) {
-        if (p->listen) {
+        if (p->pp_capable && p->listen) {
             p->pp_window = true; /* configure window opens for the listener */
         }
-        log_cmd(p, OC_PPC, b, 0);
+        log_cmd(p, OC_PPC, raw, 0);
     } else if (b == 0x15u) {
         p->pp_configured = false;
-        p->pp_window = false;
-        log_cmd(p, OC_PPU, b, 0);
+        log_cmd(p, OC_PPU, raw, 0);
     } else if (b >= 0x60u) {
         uint8_t arg = (uint8_t)(b & 0x1Fu);
         if (p->pp_window) {
@@ -79,40 +85,38 @@ static void handle_command(oracle_peer_t *p, uint8_t b) {
                 p->pp_sense = ((b & 0x08u) != 0u);
                 p->pp_line = (uint8_t)(b & 0x07u);
             }
-            p->pp_window = false;
         }
-        log_cmd(p, OC_SEC, b, arg);
+        log_cmd(p, OC_SEC, raw, arg);
     } else {
         switch (b) {
         case 0x01u:
             if (p->listen) {
                 p->gtl_count++;
             }
-            log_cmd(p, OC_GTL, b, 0);
+            log_cmd(p, OC_GTL, raw, 0);
             break;
         case 0x04u:
             if (p->listen) {
                 p->sdc_count++;
             }
-            log_cmd(p, OC_SDC, b, 0);
+            log_cmd(p, OC_SDC, raw, 0);
             break;
         case 0x08u:
             if (p->listen) {
                 p->get_count++;
             }
-            log_cmd(p, OC_GET, b, 0);
+            log_cmd(p, OC_GET, raw, 0);
             break;
         case 0x09u:
-            log_cmd(p, OC_TCT, b, 0);
+            log_cmd(p, OC_TCT, raw, 0);
             break;
         case 0x11u:
-            log_cmd(p, OC_LLO, b, 0);
+            log_cmd(p, OC_LLO, raw, 0);
             break;
         default:
-            log_cmd(p, OC_OTHER, b, 0);
+            log_cmd(p, OC_OTHER, raw, 0);
             break;
         }
-        p->pp_window = false;
     }
 }
 
@@ -127,41 +131,33 @@ static void acceptor_round(oracle_peer_t *p, bool atn, bool dav,
         p->byte_taken = false;
         return;
     }
-    bool room = atn || (p->rx_len < ORACLE_RX_MAX);
-    if (p->hold_byte && !atn && dav && !p->byte_taken) {
-        /* O15: deliberately stall INSIDE the byte cycle: NRFD released
-         * (was ready), NDAC held -- the source waits with DAV asserted,
-         * the byte is provably in flight. */
-        o_set(p, VBL_NRFD, false);
+    if (!dav) {
+        /* Return to not accepted before advertising space again. */
         o_set(p, VBL_NDAC, true);
+        o_set(p, VBL_NRFD, !atn && p->rx_len == ORACLE_RX_MAX);
+        p->byte_taken = false;
         return;
     }
-    if (dav && !p->byte_taken) {
-        if (room) {
-            if (atn) {
-                handle_command(p, dio);
-            } else {
-                p->rx[p->rx_len++] = dio;
-            }
-            p->byte_taken = true;
-            o_set(p, VBL_NDAC, false); /* accept pulse */
-            o_set(p, VBL_NRFD, !room ? true : false); /* ready for next */
-        } else {
-            o_set(p, VBL_NRFD, true); /* backpressure */
+
+    /* ACDS/AWNS: close the ready window BEFORE releasing NDAC.
+     * Hold both outputs, including the ACK, until DAV goes away. */
+    o_set(p, VBL_NRFD, true);
+    if (!p->byte_taken) {
+        if (!atn && (p->hold_byte || p->rx_len >= ORACLE_RX_MAX)) {
             o_set(p, VBL_NDAC, true);
+            return;
         }
-        return;
+        p->byte_taken = true;
+        p->cmd_pending = atn;
+        if (atn) {
+            handle_command(p, dio);
+            p->cmd_start_us = p->now_us;
+        } else {
+            p->rx[p->rx_len++] = dio;
+        }
     }
-    if (p->byte_taken && !dav) {
-        p->byte_taken = false; /* source saw the accept: byte cycle done */
-    }
-    o_set(p, VBL_NDAC, true); /* nothing pending: not-accepted idle level */
-    /* Final audit 7.2: a STRICT 488.1 acceptor holds NRFD (not ready)
-     * while the just-accepted byte's DAV is still asserted (the AWNS
-     * output function: rfd released only in AIDS/ACRS). The lenient
-     * version (release both simultaneously) masked source timing
-     * errors. Readiness for the NEXT byte resumes once DAV drops. */
-    o_set(p, VBL_NRFD, !(room && !dav));
+    /* T3 is 1 us for this peer. A stopped clock cannot end T3. */
+    o_set(p, VBL_NDAC, p->cmd_pending && p->now_us == p->cmd_start_us);
 }
 
 /* --- hand-written talker --------------------------------------------------- */
@@ -177,14 +173,11 @@ static void talker_round(oracle_peer_t *p, bool atn, bool nrfd, bool ndac) {
         return;
     }
     bool want = p->talk && !atn &&
-                ((p->spe && !p->stb_sent) ||
-                 (p->tx_armed && p->tx_pos < p->tx_len));
+                (p->spe ? !p->stb_sent : p->tx_armed && p->tx_pos < p->tx_len);
     if (!want) {
         o_set(p, VBL_DAV, false);
         o_set(p, VBL_EOI, false);
-        if (!(p->pp_configured && atn)) {
-            vbus_release_dio(p->bus, p->self_id);
-        }
+        vbus_release_dio(p->bus, p->self_id); /* separate PPR drivers */
         if (p->tx_phase != 0) {
             p->tx_phase = 0;
         }
@@ -202,13 +195,18 @@ static void talker_round(oracle_peer_t *p, bool atn, bool nrfd, bool ndac) {
         o_set(p, VBL_EOI, false);
         if (!nrfd && ndac) {
             uint8_t b = stb_mode
-                ? (uint8_t)(p->stb | (p->rsv ? 0x40u : 0x00u))
+                ? (uint8_t)((p->stb & 0xBFu) | (p->rqs ? 0x40u : 0x00u))
                 : p->tx[pos];
             vbus_drive_dio(p->bus, p->self_id, b);
+            o_set(p, VBL_EOI, eoi_on);
+            p->settle_start_us = p->now_us;
             p->tx_phase = 1;
         }
         break;
-    case 1: /* settle, then assert DAV (EOI together with the last byte) */
+    case 1: /* 2 us from valid DIO + END, then recheck readiness. */
+        if (p->now_us - p->settle_start_us < 2u || nrfd || !ndac) {
+            break;
+        }
         o_set(p, VBL_DAV, true);
         o_set(p, VBL_EOI, eoi_on);
         p->tx_phase = 2;
@@ -216,7 +214,7 @@ static void talker_round(oracle_peer_t *p, bool atn, bool nrfd, bool ndac) {
     case 2: /* hold; the acceptor signals with NDAC released */
         o_set(p, VBL_DAV, true);
         o_set(p, VBL_EOI, eoi_on);
-        if (!ndac) {
+        if (!ndac && !p->stretch_dav) {
             o_set(p, VBL_DAV, false);
             o_set(p, VBL_EOI, false);
             /* 488.1: the source may drop its DIO drivers as soon as the
@@ -227,8 +225,11 @@ static void talker_round(oracle_peer_t *p, bool atn, bool nrfd, bool ndac) {
             vbus_release_dio(p->bus, p->self_id);
             if (stb_mode) {
                 p->stb_sent = true;
-                p->rsv = false; /* serviced: SRQ clears with the STB */
+                if (p->rqs) {
+                    p->rsv = false; /* acknowledge only this request */
+                }
             } else {
+                p->cmds_at_last_dab = p->n_cmds;
                 p->tx_pos++;
             }
             p->tx_phase = 3;
@@ -289,7 +290,7 @@ static bool o_read_lines(void *user, gpib_line_snap_t *snap) {
     if (ifc) {
         p->ifc_seen_round = true; /* AUD-11/derr exemptions this round */
         /* Wire rule (488.1 3.3): IFC clears the INTERFACE functions --
-         * addressing, poll arm, and any in-flight HANDSHAKE (drivers
+         * addressing, serial poll arm, and any in-flight HANDSHAKE (drivers
          * MUST come off or the controller's next command phase contends
          * DIO with our stale byte). The application's response DATA
          * survives: a re-addressed talker resumes from tx_pos, exactly
@@ -301,8 +302,7 @@ static bool o_read_lines(void *user, gpib_line_snap_t *snap) {
         p->spe = false;
         p->byte_taken = false;
         p->tx_phase = 0;
-        p->pp_configured = false;
-        p->pp_window = false;
+        /* Both PP groups survive IFC. */
         p->saw_ifc = true;
         vbus_release(p->bus, p->self_id, VBL_DAV);
         vbus_release(p->bus, p->self_id, VBL_EOI);
@@ -313,6 +313,20 @@ static bool o_read_lines(void *user, gpib_line_snap_t *snap) {
     }
 
     acceptor_round(p, atn, dav, dio);
+    /* Independent SR model: sample the preceding SRQ at entry into
+     * a poll. A late request cannot alter a negative response. */
+    if (p->talk && p->spe && !atn) {
+        if (p->srq_asserted) {
+            p->rqs = true;
+        }
+        p->srq_asserted = false;
+    } else {
+        if (!p->rsv) {
+            p->rqs = false;
+        }
+        p->srq_asserted = p->rsv && !p->rqs;
+        p->stb_sent = false;
+    }
     talker_round(p, atn, nrfd, ndac);
 
     /* Parallel poll responder: a direct rule reading -- during IDY a
@@ -324,8 +338,6 @@ static bool o_read_lines(void *user, gpib_line_snap_t *snap) {
         vbus_pp_release(p->bus, p->self_id);
     }
 
-    /* SRQ level: the service request stands until the poll services it. */
-    p->srq_asserted = p->rsv;
     o_set(p, VBL_SRQ, p->srq_asserted);
 
     vbus_tick(p->bus);
@@ -477,7 +489,7 @@ static void o_drive_data(void *user, const uint8_t *value) {
          * byte cycles mid-flight (same exemption as the DIO-read
          * check; found by the chaos stress under an injected IFC). */
         if (p->have_last_lvl && p->last_dav_lvl &&
-            p->core_dio_prev != 0xFFu && !p->ifc_seen_round) {
+            p->bus->dio_active[p->core_id] && !p->ifc_seen_round) {
             p->violations++;
             p->viol_conflict++;
         }
@@ -488,7 +500,7 @@ static void o_drive_data(void *user, const uint8_t *value) {
      * Rev10 §6.4: uses the ring-independent last levels, so the check
      * survives tracing-disabled wedged scenarios. */
     if (p->have_last_lvl && p->last_dav_lvl &&
-        p->core_dio_prev != 0xFFu && *value != p->core_dio_prev) {
+        p->bus->dio_active[p->core_id] && *value != p->core_dio_prev) {
         p->violations++;
     }
     p->core_dio_prev = *value;
@@ -566,7 +578,6 @@ void oracle_init(oracle_peer_t *p, vbus_t *bus, int core_id, uint8_t addr) {
     p->base.safe_detached = o_detached;
     p->base.executor_quiesced = o_quiesced;
     p->base.emergency_inhibit = o_inhibit;
-    p->core_dio_prev = 0xFFu;
     p->trace_enabled = true; /* the ring records by default (O14 opts out) */
     vbus_attach_as(bus, p->self_id);
 }
@@ -576,6 +587,7 @@ void oracle_arm_reply(oracle_peer_t *p, const uint8_t *data, size_t n,
     p->tx = data;
     p->tx_len = n;
     p->tx_pos = 0;
+    p->cmds_at_last_dab = 0;
     p->tx_armed = true;
     p->tx_eoi_last = eoi_last;
 }
@@ -593,6 +605,7 @@ void oracle_set_pp(oracle_peer_t *p, bool capable, bool ist) {
     p->pp_capable = capable;
     p->pp_ist = ist;
     if (!capable) {
+        p->pp_window = false;
         p->pp_configured = false;
     }
 }

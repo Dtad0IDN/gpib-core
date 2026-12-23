@@ -30,11 +30,18 @@
 #include "gpib/gpib_proto.h"
 #include "gpib/gpib_types.h"
 
+enum {
+    /* MTA + SAD + UNL + listener pairs + selected command. */
+    GPIB_SETUP_BYTES = GPIB_CFG_MAX_LISTENERS < 2
+                           ? 6 : 4 + 2 * GPIB_CFG_MAX_LISTENERS
+};
+
 /* Layout fingerprint: detects storage compiled with a different profile than
  * the core library (configuration.md --7 [D]). Multiplicative hash over all
- * layout-affecting knobs. */
+ * layout-affecting knobs. Bump the seed on storage layout changes,
+ * including changes that do not alter sizeof(struct gpib_context). */
 #define GPIB_STORAGE_FINGERPRINT \
-    (0x47504942u ^ ((uint32_t)(GPIB_CFG_ROLE) * 0x9E3779B9u) ^ \
+    (0x47504945u ^ ((uint32_t)(GPIB_CFG_ROLE) * 0x9E3779B9u) ^ \
      ((uint32_t)(GPIB_CFG_MAX_OPERATIONS) * 0x85EBCA6Bu) ^ \
      ((uint32_t)(GPIB_CFG_MAX_BLOCKS) * 0xC2B2AE35u) ^ \
      ((uint32_t)(GPIB_CFG_TRACE_EVENTS) * 0x27D4EB2Fu) ^ \
@@ -43,6 +50,7 @@
      ((uint32_t)(GPIB_CFG_MAX_LISTENERS) * 0x85EBCA6Du) ^ \
      ((uint32_t)(GPIB_CFG_DF_EVENTS) * 0x27D4EB31u) ^ \
      ((uint32_t)(GPIB_CFG_PROCESS_BUDGET) * 0x165667B5u) ^ \
+     0x54584E03u ^ /* transaction layout revision */ \
      ((uint32_t)sizeof(struct gpib_context)))
 
 typedef enum gpib_txn_state {
@@ -65,74 +73,92 @@ typedef enum gpib_block_state {
 
 typedef struct gpib_txn_record {
     gpib_txn_state_t state;
-    uint32_t generation; /* H6: 32-bit (bumped on ACK; 0 = never used) */
-    gpib_address_t address;
-    const gpib_address_t *listeners_first; /* WRITE_MANY list (borrowed) */
-    size_t listener_count;
+    uint32_t generation; /* H6: 32-bit, bumped on ACK */
     gpib_request_kind_t kind;
+    /* R17-01: FIFO order survives block slot reuse and sequence wrap. */
+    uint32_t next_block_seq;
+    uint64_t deadline_us; /* absolute logical deadline, 0 = none */
     size_t block_count;
     size_t blocks_terminal;
-    /* R17-01: per-transaction FIFO sequence for block dispatch. The
-     * physical block-slot index must NEVER define transfer order: an
-     * ACK frees a low slot mid-stream and a later submit_block reuses
-     * it -- dispatching by slot reordered A B C D into A B D C. */
-    uint32_t next_block_seq;
-    size_t rx_limit;       /* READ stream target (rx_min_bytes), 0 = EOI only */
-    size_t stream_bytes;   /* cross-block confirmed byte accumulation */
-    uint64_t deadline_us;  /* absolute logical deadline, 0 = none ([P]) */
-    uint8_t spoll_stb;     /* internal STB staging of a serial poll */
-    uint8_t stop_cond;     /* gpib_stop_cond_t of the READ (16.2.6) */
-    uint8_t stop_dab;      /* GPIB_STOP_DAB: the match byte */
-    /* SEND COMMAND: byte count and the fixed copy (the caller's buffer
-     * may be stack-scoped: cmd_stored[] keeps the data alive until ACK;
-     * the sequencer reads ONLY cmd_stored). */
-    size_t cmd_len;
-    uint8_t cmd_stored[GPIB_CFG_MAX_CMDS];
-    /* ALLSPOLL/FINDRQS: the address list (borrowed) and the STB results
-     * (owned by the application, written by the core when each poll
-     * completes). */
-    const uint8_t *poll_addrs;
-    size_t poll_count;
-    size_t poll_index;
-    uint8_t *poll_results;
-    /* FINDRQS: index of the requesting device, (size_t)-1 until found. */
-    size_t find_index;
-    size_t *find_out; /* borrowed caller output, written at completion */
-    /* FINDLSTN: candidate addresses and results (borrowed). */
-    const uint8_t *probe_addrs;
-    bool *probe_results;
-    size_t probe_count;
-    size_t probe_index;
-    uint8_t probe_state; /* 0=send MLA, 1=observe NDAC */
-    uint8_t ppr_byte;    /* PPOLL: the read PPR result */
-    bool retired;        /* R17-02: generation exhausted; slot retired */
-    /* RESET: the staged *RST message for the current target. */
-    uint8_t rst_msg[6];
-    gpib_result_t result;  /* valid in TXN_RESULT_READY */
+    size_t stream_bytes; /* cross-block confirmed byte accumulation */
+    gpib_address_t address;
+    bool retired; /* R17-02: generation exhausted; slot retired */
+
+    /* Tagged by kind while OPEN/FINISHING. Only the ledger switches to
+     * result, after all blocks are terminal. Block views never point here. */
+    union {
+        struct { /* WRITE_MANY and section 16 listener / send requests */
+            const gpib_address_t *listeners; /* borrowed */
+            size_t count;
+            uint8_t term;
+        } multi;
+        struct { /* READ / RECEIVE / RECEIVE_RESPONSE / DEV_RX */
+            size_t limit; /* READ target, zero means no length target */
+            uint8_t stop_cond;
+            uint8_t stop_dab;
+        } rx;
+        struct { /* CMDS: the caller's command list can be stack-local */
+            size_t len;
+            uint8_t bytes[GPIB_CFG_MAX_CMDS];
+        } cmd;
+        struct { /* ALLSPOLL / FINDRQS */
+            const uint8_t *addrs;
+            size_t count;
+            size_t index;
+            uint8_t *results;
+            const gpib_address_t *extended;
+            size_t *find_out;
+        } poll;
+        struct { /* RESET: list and message are live together */
+            const uint8_t *addrs;
+            size_t count;
+            size_t index;
+            const gpib_address_t *extended;
+        } reset;
+        struct { /* FINDLSTN */
+            const uint8_t *addrs;
+            void *results; /* bool[] or uint32_t[] */
+            uint8_t mode, sad;
+            size_t count;
+            size_t index;
+        } probe;
+        uint8_t poll_byte; /* SPOLL STB or PPOLL PPR */
+        gpib_result_t result; /* TXN_RESULT_READY through transaction ACK */
+    };
 } gpib_txn_record_t;
 
+/* Private representation. Only gpib_result_peek expands the byte codes
+ * to public enums. The block owns the actual poll byte through its ACK. */
+typedef struct gpib_block_result {
+    size_t bytes_confirmed;
+    uint8_t status;    /* gpib_status_t */
+    uint8_t reason;    /* gpib_term_reason_t */
+    uint8_t end_cause; /* gpib_end_cause_t */
+    bool last_byte_uncertain;
+} gpib_block_result_t;
+
 typedef struct gpib_block_record {
-    gpib_block_state_t state;
-    uint32_t generation; /* H6 */
-    /* Correlation only, deliberately no live reference into the transaction
-     * ledger: transaction slot reuse cannot corrupt this record (FIX-01,
-     * REQ-077). */
+    /* Independent identities: an old block may outlive its transaction. */
+    uint32_t generation;
+    uint32_t txn_generation;
+    const uint8_t *data; /* RX view is valid until this block's ACK */
     uint16_t txn_slot;
-    uint32_t txn_generation; /* H6 */
-    uint32_t txn_seq; /* R17-01: submit-order sequence within the txn:
-                       * dispatch picks the LOWEST seq among queued
-                       * blocks, independent of the physical slot. */
-    /* Borrowed zero-copy payload, valid until the block's own ACK. */
-    const uint8_t *data;
-    size_t len;
-    bool is_rx;         /* RX blocks expose a read-only view before ACK */
-    bool quarantined;   /* undemostrable quiescence: pinned forever (LED-04) */
-    bool retired;       /* R17-02: generation exhausted; never reused */
-    uint8_t internal_payload; /* AUD-16: block-OWNED one-byte storage for
-                               * SPOLL STB / PPOLL PPR / FINDRQS STB --
-                               * the view must stay valid until THIS
-                               * block's ACK, surviving txn slot reuse. */
-    gpib_result_t result; /* valid in BLOCK_RESULT_READY */
+    uint8_t state; /* gpib_block_state_t */
+    bool is_rx;
+    bool quarantined; /* pinned after loss of mandatory history */
+    bool retired;     /* exhausted generation, never reused */
+    uint8_t internal_payload; /* SPOLL/PPOLL byte, zero for other results */
+
+    /* QUEUED: FIFO tag and capacity. The executor snapshots the length.
+     * Only after quiescence (or cancellation before dispatch) may a
+     * terminal result replace the queue metadata. */
+    union {
+        struct {
+            size_t len;
+            uint32_t txn_seq;
+        } queued;
+        gpib_block_result_t result; /* read only in BLOCK_RESULT_READY */
+    };
 } gpib_block_record_t;
 
 /* Mailbox host model (MAILBOX_IRQ_CONTRACT --2): exactly one action slot per
@@ -190,20 +216,20 @@ struct gpib_context {
      * bytes via SH as CACS) -> DATA_TX (SH as TACS) / DATA_RX (AH) ->
      * LISTEN_CMDS (external ATN stole the bus: capture command bytes). */
     struct {
+        bool protocol_busy; /* caller-owned composite controls submission */
         uint8_t seq;      /* gpib_lseq_t */
+        bool ctrl_tct_pulse;   /* TCT accepted this step (receiver side) */
+        bool send_tct;         /* controller is sending TCT (sender side) */
         gpib_sh_t sh;
         gpib_ah_t ah;
         gpib_addr_engine_t addr;
         gpib_talker_t tk;   /* device role: talker FSM (own address) */
         gpib_listener_t ln; /* device role: listener FSM (own address) */
         gpib_controller_t ctrl; /* controller function groups */
-        bool ctrl_tct_pulse;   /* TCT accepted this step (receiver side) */
-        bool send_tct;         /* controller is sending TCT (sender side) */
-        /* Prologue capacity: MTA + UNL + MAX_LISTENERS x (MLA + optional SAD)
-         * vs MAX_CMDS, whichever is larger. */
-        uint8_t cmds[GPIB_CFG_MAX_CMDS < (2 + 2 * GPIB_CFG_MAX_LISTENERS)
-                         ? (2 + 2 * GPIB_CFG_MAX_LISTENERS)
-                         : GPIB_CFG_MAX_CMDS];
+        /* SEND with controller SAD and all listener SADs, or SPOLL
+         * with both SADs (six bytes), or a raw command stream. */
+        uint8_t cmds[GPIB_CFG_MAX_CMDS < GPIB_SETUP_BYTES
+                         ? GPIB_SETUP_BYTES : GPIB_CFG_MAX_CMDS];
         size_t n_cmds;
         size_t cmd_pos;
         uint8_t post[4];  /* command epilogue (serial poll: SPD, UNT) */
@@ -222,10 +248,7 @@ struct gpib_context {
          * drive of the sequencer --- never driven as a standalone request
          * (that would clobber DAV/ATN of an active transfer). */
     bool sc_ifc;
-    bool sc_ifc_last; /* previous round's sc_ifc: the OWN pulse reads
-                       * back TRUE one exchange after its release
-                       * (wired-OR) -- the external-IFC detector must
-                       * not fire on our own trailing edge (F01). */
+    bool sc_ifc_last; /* IFC value sent by the most recent drive call */
     bool rx_stop_hold; /* F13: a completed RECEIVE holds NRFD/NDAC TRUE
                         * (488.2 16.2.6 stop state) until the next
                         * control sequence; materialized by poll_idle. */
@@ -246,9 +269,13 @@ struct gpib_context {
     bool pp_drove_dio; /* device PP1 (F04): WE own the DIO drivers this
                         * round for the PPR answer -- release when the
                         * PPAS window closes. */
+    bool tcs_guard_invalid; /* restart T10/T7 on the next valid sample */
+    bool tcs; /* local synchronous take-control request, CSBS through CSWS */
+    bool sample_valid; /* fresh line sample for SETADD */
     uint64_t probe_settle_deadline; /* FINDLSTN 17.6.5: end of the
                                      * >= 1.5 ms ATN-false window */
     bool sc_ren;
+    bool last_nrfd, last_ndac; /* preserve our own drive for REN-only requests */
     bool cic_once; /* has EVER held CIC (power-on IFC or TCT) */
     uint32_t idy_rounds; /* AUD-14 runaway cap (time is the real bound) */
     uint64_t idy_start_us; /* AUD-14: physical IDY start (T6 by time) */
@@ -280,6 +307,9 @@ struct gpib_context {
     gpib_sr_t sr;
     uint8_t device_stb; /* STB without B6; core ORs RQS during SPAS */
     bool device_rsv;
+    /* Set-rsv synchronizer (488.2 Fig. 11-5). DIRECT keeps the raw
+     * 488.1 interface independent of the optional status module. */
+    uint8_t sr_mode;
     /* Device PP1 (488.1 2.9): the parallel poll responder of THIS core
      * (F04) -- configured remotely via PPC/PPE, answering on IDY. */
     gpib_pp_t pp;
@@ -301,7 +331,18 @@ struct gpib_context {
 #if GPIB_CFG_TRACE_EVENTS > 0
     /* Binary trace ring (errors_and_diagnostics --5): oldest records are
      * dropped on overflow and counted, never coalesced or reordered. */
-    gpib_trace_event_t trace[GPIB_CFG_TRACE_EVENTS];
+    /* Keep the public dump format. Separate the fields by alignment so
+     * each entry costs 18 bytes before padding at the array boundaries.
+     * The owner publishes all three parts before advancing trace_head. */
+    struct {
+        uint64_t ts_us[GPIB_CFG_TRACE_EVENTS];
+        uint32_t c[GPIB_CFG_TRACE_EVENTS];
+        struct {
+            uint16_t kind;
+            uint16_t a;
+            uint16_t b;
+        } tag[GPIB_CFG_TRACE_EVENTS];
+    } trace;
     size_t trace_head;   /* next write position */
     size_t trace_count;  /* valid records in the ring */
     uint64_t trace_dropped;

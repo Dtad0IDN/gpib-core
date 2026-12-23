@@ -1,6 +1,8 @@
 #ifndef GPIB_INTERNAL_H
 #define GPIB_INTERNAL_H
 
+enum { GPIB_RSV_DIRECT, GPIB_RSV_SRIS, GPIB_RSV_SRWS, GPIB_RSV_SRAS };
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -75,12 +77,17 @@ bool gpib_action_busy(const struct gpib_context *ctx);
 enum gpib_lseq {
     GPIB_LSEQ_IDLE = 0,
     GPIB_LSEQ_CMD,
+    GPIB_LSEQ_TAKE_CONTROL, /* complete only in CACS */
+    GPIB_LSEQ_DATA_START,
     GPIB_LSEQ_DATA_TX,
     GPIB_LSEQ_DATA_RX,
     GPIB_LSEQ_EPILOGUE,     /* command epilogue after the data phase */
     GPIB_LSEQ_LISTEN_CMDS,
     GPIB_LSEQ_DEV_WAIT,     /* device role: wait for addressing, exchange */
     GPIB_LSEQ_POLL_ADDR,    /* ALLSPOLL/FINDRQS: MTA(next) with SPE armed */
+    GPIB_LSEQ_WAIT_REN,      /* 16.2.10-13, before any addressing */
+    GPIB_LSEQ_RESET_REN,     /* wait for REN on the bus */
+    GPIB_LSEQ_RESET_IFC,     /* wait for the dedicated RESET pulse */
     GPIB_LSEQ_DATA_TX_PENDING, /* RESET: MLA staged, switch to DATA_TX */
     GPIB_LSEQ_PPOLL_IDY,    /* PPOLL: ATN+EOI asserted, wait T6, read PPR */
     GPIB_LSEQ_FINDLSTN_PROBE /* FINDLSTN: send MLA, observe NDAC */
@@ -88,6 +95,7 @@ enum gpib_lseq {
 
 /* True when the port provides the line slice. */
 bool gpib_line_mode(const struct gpib_context *ctx);
+bool gpib_lineexec_can_sync(const struct gpib_context *ctx);
 
 /* Build the controller command prologue for the published action:
  * TX to listeners: UNL, MLA*, MTA(own); RX from device: UNL, MLA(own),
@@ -105,12 +113,14 @@ void gpib_lineexec_release_hold_atn(struct gpib_context *ctx);
 
 /* AUD-17: bounded drain of the port event queue from idle/queued
  * rounds. Consumes HISTORY_LOST and untagged facts; stale tagged facts
- * are discarded by generation. */
-void gpib_executor_pump_events(struct gpib_context *ctx, int budget);
+ * are discarded by generation. False defers sampling if the queue
+ * may still contain older facts or a terminal event has arrived. */
+bool gpib_executor_pump_events(struct gpib_context *ctx, int budget);
 
 /* A02: reset the device-side interface functions on an UNTAGGED queued
  * IFC fact (works with and without a live action). */
 void gpib_lineexec_external_ifc(struct gpib_context *ctx);
+bool gpib_lineexec_byte_pending(const struct gpib_context *ctx);
 
 /* The drive composer (R7-01): merges the persistent SC lines into every
  * exchange-scoped drive. Exported for the executor's stop path (C3). */
@@ -129,6 +139,7 @@ void gpib_lineexec_poll_idle(struct gpib_context *ctx);
 
 /* Release all lines (used when the action ends or the instance stops). */
 void gpib_lineexec_release(struct gpib_context *ctx);
+void gpib_lineexec_drain_rx(struct gpib_context *ctx);
 
 /* --- binary trace (trace.c) ----------------------------------------------- */
 

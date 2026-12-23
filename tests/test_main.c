@@ -28,6 +28,20 @@ void suite_s2oracle(void);
 void suite_optfeatures(void);
 void suite_oracle(void);
 void suite_stress(void);
+void suite_handshake(void);
+void suite_addressing(void);
+void suite_service(void);
+void suite_parallel_poll(void);
+void suite_controller(void);
+void suite_async(void);
+void suite_section16(void);
+void suite_section17(void);
+void suite_messages(void);
+void suite_common(void);
+void suite_status(void);
+void suite_sync(void);
+void suite_buffers(void);
+void suite_remote(void);
 
 typedef void (*suite_fn_t)(void);
 
@@ -38,14 +52,14 @@ static const suite_fn_t k_suites[] = {
     suite_proto,     suite_linesim,   suite_lineexec, suite_tlc,
     suite_spoll,     suite_devneg,    suite_dualcore, suite_rldcdt,
     suite_m4882,     suite_s2oracle,  suite_optfeatures, suite_oracle,
-    suite_stress
+    suite_stress,    suite_handshake, suite_addressing, suite_service, suite_parallel_poll, suite_controller, suite_async, suite_section16, suite_section17, suite_messages, suite_common, suite_status, suite_sync, suite_buffers, suite_remote
 };
 
 static const char *k_names[] = {
     "addr", "lifecycle", "ledger", "txn", "mbx", "emergency", "stream",
     "vbus", "trace", "deadline", "interleave", "litmus", "proto",
     "linesim", "lineexec", "tlc", "spoll", "devneg", "dualcore", "rldcdt",
-    "m4882", "s2oracle", "optfeatures", "oracle", "stress"
+    "m4882", "s2oracle", "optfeatures", "oracle", "stress", "handshake", "addressing", "service", "parallel_poll", "controller", "async", "section16", "section17", "messages", "common", "status", "sync", "buffers", "remote"
 };
 
 unsigned g_checks;

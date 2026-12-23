@@ -263,11 +263,7 @@ static void c_drive(void *user, const gpib_line_drive_t *req) {
 
 static void c_drive_data(void *user, const uint8_t *dio) {
     mock_ctrl_t *m = &self(user)->c;
-    if (dio != NULL) {
-        vbus_drive_dio(&m->bus, DEV_ID, *dio);
-    } else {
-        vbus_release_dio(&m->bus, DEV_ID);
-    }
+    vbus_port_data(&m->bus, DEV_ID, dio);
 }
 
 static void ctrl_set_prologue(mock_ctrl_port_t *p, uint8_t dev_addr,

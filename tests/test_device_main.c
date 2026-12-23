@@ -5,6 +5,7 @@
  * Compiled with GPIB_CFG_ROLE=DEVICE and DEVLINE_DEVICE_BUILD. */
 
 #include "gpib/gpib.h"
+#include "gpib/gpib_protocols.h"
 #include "gpib/gpib_port.h"
 #include "gpib/gpib_storage.h"
 #include "test_util.h"
@@ -13,6 +14,11 @@ unsigned g_checks;
 unsigned g_failures;
 
 void suite_devmode(void);
+void suite_async(void);
+void suite_status(void);
+void suite_sync(void);
+void suite_buffers(void);
+void suite_remote(void);
 
 static uint8_t s_tx[8];
 
@@ -26,6 +32,8 @@ int main(void) {
     gpib_trace_info_t tinfo;
 
     memset(&p, 0, sizeof(p));
+    p.system_controller = true;
+    CHECK(gpib_init(&ctx, &p) == GPIB_UNSUPPORTED);
     p.system_controller = false; /* a Device is never the system controller */
     p.own_address.primary = 5;
     CHECK(gpib_init(&ctx, &p) == GPIB_OK);
@@ -42,8 +50,33 @@ int main(void) {
     r.kind = GPIB_REQ_WRITE_MANY;
     CHECK(gpib_submit(&ctx, &r, &t, &b) == GPIB_UNSUPPORTED);
 
+    for (unsigned k = GPIB_REQ_SEND_SETUP; k <= GPIB_REQ_TRIGGER; ++k) {
+        r.kind = (gpib_request_kind_t)k;
+        CHECK(gpib_submit(&ctx, &r, &t, &b) == GPIB_UNSUPPORTED);
+    }
+
+    CHECK(gpib_take_control_sync(&ctx, &t, &b) == GPIB_UNSUPPORTED);
+    r.kind = GPIB_REQ_FINDLSTN_EXT;
+    CHECK(gpib_submit(&ctx, &r, &t, &b) == GPIB_UNSUPPORTED);
+    gpib_4882_t module;
+    gpib_4882_init(&module, "AC,M,0,V");
+    CHECK(gpib_request_rqc(&ctx, &module) == GPIB_UNSUPPORTED);
+    CHECK(!(module.esr & 2u));
+    /* Common commands and response terminator on the device build. */
+    module.controller_capable = true;
+    CHECK(gpib_4882_feed(&module, "*PCB 2\n", 7) && !module.pcb_valid);
+    CHECK(module.esr == 0xA0);
+    CHECK(gpib_4882_feed(&module, "*CLS;*OPC?\n", 11));
+    size_t wire_len;
+    const char *wire = gpib_4882_wire(&module, &wire_len);
+    CHECK(wire && wire_len == 2 && wire[0] == '1' && wire[1] == '\n');
+    CHECK(gpib_4882_confirm(&module, 2) && module.stb == 0 && !module.esr);
+    gpib_protocol_t job;
+    gpib_protocol_plan_t plan = { .kind = GPIB_PASSCTL };
+    CHECK(gpib_protocol_start(&ctx, &job, &plan) == GPIB_UNSUPPORTED);
+
     /* Own-address configuration: secondary 1 is now valid (TE/LE).
-     * Only values > 31 are out of the SAD encoding space. */
+     * Only values 0..30 are valid secondary addresses. */
     {
         gpib_address_t good = { 9, 0, false };
         gpib_address_t sec_ok = { 9, 1, true };
@@ -64,6 +97,11 @@ int main(void) {
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
 
     /* Full device-line E2E: supply/sink/service channel. */
+    suite_async();
+    suite_status();
+    suite_sync();
+    suite_buffers();
+    suite_remote();
     suite_devmode();
 
     printf("gpib-core DEVICE: checks=%u failures=%u\n", g_checks,

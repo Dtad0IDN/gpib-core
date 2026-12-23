@@ -38,18 +38,18 @@ struct gpib_port; /* level-2 adapter contract, see gpib_port.h */
 
 /** Immutable instance parameters (REQ-003). */
 typedef struct gpib_init_params {
-    bool system_controller;     /**< immutable after init */
+    bool system_controller;     /**< immutable, true unsupported in Device builds */
     gpib_address_t own_address; /**< own address form (Device listen/talk) */
     const struct gpib_port *port; /**< NULL selects the host null port */
-    bool pp_capable; /**< device-role PP1 responder armed at init (F04);
+    bool pp_capable; /**< enable PP1 capability. PPC/PPE arm the responder,
                           false = PP0: never answers a parallel poll */
 } gpib_init_params_t;
 
 /** One externally submitted operation request. */
 typedef struct gpib_request {
     gpib_request_kind_t kind;
-    gpib_address_t address;         /* remote address for WRITE/READ */
-    const gpib_address_t *listeners; /* WRITE_MANY target list */
+    gpib_address_t address;         /* single remote address */
+    const gpib_address_t *listeners; /* WRITE_MANY or section 16 list */
     size_t listener_count;
     const void *tx_data;            /* first zero-copy TX block (borrowed) */
     size_t tx_len;                  /* zero-length blocks: policy [O] OPEN-23 */
@@ -62,6 +62,7 @@ typedef struct gpib_request {
     size_t *find_out;               /* FINDRQS: result index output */
     gpib_stop_cond_t stop_cond;     /* RECEIVE stop condition (16.2.6) */
     uint8_t stop_dab;               /* GPIB_STOP_DAB: the match byte */
+    gpib_send_term_t send_term;     /* SEND / SEND_DATA_BYTES only */
 } gpib_request_t;
 
 /** Instance status snapshot for diagnostics. */
@@ -95,10 +96,11 @@ typedef struct gpib_fault_snapshot {
     size_t quarantined_blocks;
     uint64_t srq_events;
     uint64_t dropped_stale_events;
-    uint64_t device_events_dropped;
+    uint64_t device_events_dropped; /**< Lost raw command bytes. */
     bool command_valid;   /**< ATN command captured by P1 yield */
     uint8_t command_byte; /**< never part of RX payload */
     bool snapshot_valid;
+    uint64_t df_events_dropped; /**< Lost RL/DC/DT events, separate from raw bytes. */
 } gpib_fault_snapshot_t;
 
 /** Binary trace ring statistics. */
@@ -169,6 +171,22 @@ gpib_status_t gpib_get_fault_snapshot(gpib_context_t *ctx,
  * the slot of every block offered now; rejection transfers no ownership
  * (REQ-032/033, TXN-01). Remote-addressed operations are Controller-only
  * (REQ-017).
+ *
+ * IEEE 488.2 section 16, Controller line ports. Zero-initialize req.
+ * SEND_SETUP and SEND require listeners/listener_count. SEND and
+ * SEND_DATA_BYTES take tx_data/tx_len and send_term. Only SEND_DATA_BYTES
+ * permits zero bytes (NL_END or NULL). Counts exclude an appended NL.
+ * WRITE and WRITE_MANY retain their original last-byte EOI policy.
+ * RECEIVE_SETUP and RECEIVE use address. RECEIVE and RECEIVE_RESPONSE
+ * take rx_data/rx_cap and stop_cond. The selected character alone stops
+ * a character-based receive. A full buffer also stops the operation.
+ * Follow a completed SETUP with the matching address-free data operation.
+ * Submit one request per part. Borrowed buffers and listener lists must
+ * remain valid and unchanged until completion.
+ * DEVICE_CLEAR, ENABLE_LOCAL, ENABLE_REMOTE and TRIGGER take a listener
+ * list or zero listeners for the unaddressed form. SET_RWLS requires a
+ * list. SEND_LLO takes none. LOCAL, REMOTE, RWLS and LLO require SC.
+ * See docs/IEEE488_2_16_RU.md for the sequences and examples.
  */
 gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     gpib_handle_t *txn_out, gpib_handle_t *first_block_out);
@@ -189,7 +207,8 @@ gpib_status_t gpib_serial_poll(gpib_context_t *ctx, uint8_t address,
 /**
  * Device role: queue a buffer to be SENT once an external controller
  * addresses this device as talker (MTA(own) and ATN released). EOI is
- * asserted with the last byte. Device-role builds only.
+ * asserted with the last byte. Queuing a buffer does not restart an
+ * ongoing command or serial poll handshake. Device-role builds only.
  */
 gpib_status_t gpib_device_supply(gpib_context_t *ctx, const void *data,
     size_t len, gpib_handle_t *txn_out, gpib_handle_t *block_out);
@@ -197,16 +216,19 @@ gpib_status_t gpib_device_supply(gpib_context_t *ctx, const void *data,
 /**
  * Device role: provide a buffer to be FILLED once an external controller
  * addresses this device as listener (MLA(own) and data flows). Completes
- * on EOI or when the buffer is full. Device-role builds only.
+ * on EOI or when the buffer is full. On interruption use only the
+ * bytes_confirmed prefix. A new buffer starts at offset zero and
+ * waits for the previous DAV cycle to end. Device-role builds only.
  */
 gpib_status_t gpib_device_sink(gpib_context_t *ctx, void *buf, size_t cap,
     gpib_handle_t *txn_out, gpib_handle_t *block_out);
 
 /**
  * Controller: pass bus control to the controller at `address`
- * (MTA(address), TCT). On completion the local controller function groups
- * have left CIC (CACS -> CTRS -> CIDS); the receiving core observes the
- * takeover through its own controller FSM. Controller-role builds only.
+ * (MTA(address), TCT). A transfer to another controller leaves CIC
+ * (CACS -> CTRS -> CIDS). A fully addressed self (TADS) retains CIC.
+ * A stop during CTRS relinquishes CIC with last_byte_uncertain set.
+ * Controller-role builds only.
  */
 gpib_status_t gpib_pass_control(gpib_context_t *ctx, uint8_t address,
     gpib_handle_t *txn_out, gpib_handle_t *block_out);
@@ -215,17 +237,30 @@ gpib_status_t gpib_pass_control(gpib_context_t *ctx, uint8_t address,
  * Controller: the SEND COMMAND control sequence (488.2 --16.2.1) --- send an
  * arbitrary list of 7-bit ATN-true command bytes (DIO8 FALSE). This is the
  * building block for DEVICE CLEAR (DCL/SDC), TRIGGER (GET), SEND LLO and
- * any non-standard sequence. Asynchronous like every operation.
+ * any non-standard sequence. TCT outside local TADS relinquishes CIC
+ * even if no recipient takes over. Any remaining command bytes are
+ * skipped and the result is GPIB_TERM_PHASE_INTERRUPTED.
  */
 gpib_status_t gpib_send_commands(gpib_context_t *ctx, const uint8_t *cmds,
     size_t n, gpib_handle_t *txn_out, gpib_handle_t *block_out);
+
+/** Request ATN without sending a command byte. Line-mode CIC only,
+ * in standby as an addressed listener, outside an open READ stream.
+ * GPIB_OK means queued. Process and ACK both results as usual. Success
+ * requires CACS after T9. A changed role at dispatch interrupts the
+ * request. No fallback to asynchronous takeover. Once tcs is raised,
+ * cancel/timeout retires the request but the interface finishes tcs.
+ * Commands after a receive already perform this takeover automatically. */
+gpib_status_t gpib_take_control_sync(gpib_context_t *ctx,
+    gpib_handle_t *txn_out, gpib_handle_t *block_out);
 
 /**
  * Controller (system controller, C2): the SEND IFC control sequence
  * (488.2 --16.2.8) --- pulse the IFC line for the T8 hold (>100 --s). All
  * talkers/listeners are unaddressed and control returns to this
- * controller. Synchronous within one process round-trip ([P] host model:
- * the pulse completes inside gpib_process while the FSM hold runs).
+ * controller. This only queues a request. Continue calling gpib_process
+ * until the pulse has been driven and the T8 hold has elapsed.
+ * In line mode this preempts an ongoing byte exchange (GPIB_TERM_IFC).
  */
 gpib_status_t gpib_interface_clear(gpib_context_t *ctx);
 
@@ -258,7 +293,8 @@ gpib_status_t gpib_allspoll(gpib_context_t *ctx, const uint8_t *addrs,
  * `*found` receives the index into `addrs` of the requesting device, and
  * the transaction result bytes_confirmed counts the polls performed. If
  * no device requests, the action still completes; `*found` is then
- * (size_t)-1.
+ * SIZE_MAX and the transaction result status is GPIB_NOT_FOUND.
+ * Call after observing SRQ. Sampling it again could miss a pulse.
  */
 gpib_status_t gpib_findrqs(gpib_context_t *ctx, const uint8_t *addrs,
     size_t n, uint8_t *results, size_t *found, gpib_handle_t *txn_out,
@@ -268,9 +304,9 @@ gpib_status_t gpib_findrqs(gpib_context_t *ctx, const uint8_t *addrs,
  * Controller: the RESET protocol (488.2 --17.1, mandatory), three levels
  * in order: bus initialization (ENABLE REMOTE all + SEND IFC), message
  * exchange initialization (DEVICE CLEAR all = DCL), device initialization
- * (SEND "*RST<PMT>" to every supplied address). The bus levels run
- * synchronously; the *RST sends are queued as one WRITE_MANY-style
- * action per address in order. System controller required.
+ * (SEND "*RST<PMT>" to every supplied address). The operation is
+ * queued. REN and IFC are requested only after dispatch in line mode.
+ * System controller required.
  */
 gpib_status_t gpib_system_reset(gpib_context_t *ctx, const uint8_t *addrs,
     size_t n, gpib_handle_t *txn_out, gpib_handle_t *block_out);
@@ -287,14 +323,15 @@ gpib_status_t gpib_parallel_poll(gpib_context_t *ctx,
 /**
  * Controller: CONFIGURE PARALLEL POLL for one device (488.2 §16.16) -
  * address the device as listener, send PPC then PPE(sense, line).
- * Use send_commands with [MTA(own), UNL, MLA(addr), PPC, PPE] bytes.
+ * The controller includes its own secondary address when configured.
+ * For an LE target use gpib_send_commands with SAD after MLA(addr).
  */
 gpib_status_t gpib_ppoll_configure(gpib_context_t *ctx, uint8_t addr,
     uint8_t sense, uint8_t dio_line, gpib_handle_t *txn_out,
     gpib_handle_t *block_out);
 
 /**
- * Controller: UNCONFIGURE PARALLEL POLL (482.2 §16.17) - send PPU.
+ * Controller: UNCONFIGURE PARALLEL POLL (488.2 §16.17) - send PPU.
  */
 gpib_status_t gpib_ppoll_unconfigure(gpib_context_t *ctx,
     gpib_handle_t *txn_out, gpib_handle_t *block_out);
@@ -310,22 +347,19 @@ gpib_status_t gpib_ppoll_unconfigure(gpib_context_t *ctx,
  * it. Results: `results[i]` = true if a listener was found at
  * addrs[i].
  *
- * PROFILE NOTE (F19, deliberate): the list operations (allspoll,
- * findrqs, reset, findlstn, pass_control, requestctl_pass) address
- * PRIMARY addresses only; extended (TE/LE) peers are reachable through
- * the per-request address form of WRITE/READ/SPOLL. Extending the
- * lists to full address records is an OPEN profile decision.
+ * For extended discovery submit GPIB_REQ_FINDLSTN_EXT using tx_data
+ * for primary bytes, tx_len for their count and rx_data for aligned
+ * uint32_t masks (bit 31 primary, bits 0..30 secondary). rx_cap is bytes.
+ * For RESET, ALLSPOLL and FINDRQS pass listeners/listener_count instead
+ * of tx_data/tx_len for lists of gpib_address_t. Use a line port.
  */
 gpib_status_t gpib_findlstn(gpib_context_t *ctx, const uint8_t *addrs,
     size_t n, bool *results, gpib_handle_t *txn_out,
     gpib_handle_t *block_out);
 
 /**
- * Controller: REQUESTCTL (482.2 §17.5, optional) - assert SRQ (RQS) to
- * request control from the CIC; the CIC (another controller running
- * FINDRQS or REQUESTCTL-CIC-side) identifies the requester via serial
- * poll and passes control via TCT. This side just asserts rsv; the CIC
- * side is `gpib_requestctl_pass`. Controller-role builds only.
+ * Legacy low-level request: asserts rsv only. For 17.5 use the RQC
+ * event and *PCB support in gpib_protocols.h. RQS alone never grants CIC.
  */
 gpib_status_t gpib_request_control(gpib_context_t *ctx);
 
@@ -334,12 +368,9 @@ gpib_status_t gpib_request_control(gpib_context_t *ctx);
  * address list to find the first requester (RQS set). Returns the found
  * index in `*found`, (size_t)-1 if nobody requests; the STBs land in
  * the results buffer. BLOCKING composite: pumps the instance until the
- * internal FINDRQS completes. AUD-15 (488.2 17.5.5): a generic RQS is
- * NOT proof of a request for CONTROL (that requires RQC device
- * semantics this core does not own) -- NO TCT is issued and
- * txn_out/block_out are NOT populated. The application decides and, if
- * the requester truly asked for control, calls gpib_pass_control
- * itself. The list is capped at 16 addresses.
+ * internal FINDRQS completes. NO TCT is issued. txn_out/block_out are
+ * not populated. To check ESR.RQC and hand off to this candidate, use
+ * GPIB_REQUESTCTL in gpib_protocols.h. This helper is capped at 16.
  */
 gpib_status_t gpib_requestctl_pass(gpib_context_t *ctx, const uint8_t *addrs,
     size_t n, size_t *found, gpib_handle_t *txn_out,
@@ -430,7 +461,9 @@ gpib_status_t gpib_poll_device_event(gpib_context_t *ctx, uint8_t *cmd_byte);
 /**
  * Pop the oldest device-FUNCTION event: DCAS clear (with DCL/SDC origin),
  * DTAS trigger, or an RL remote/local state change. One-shot per accepted
- * byte / transition, overflow is counted, never silently dropped.
+ * byte / transition. Overflow sets GPIB_FAULT_DF_EVENT_LOST and
+ * increments df_events_dropped. While a triggered operation runs the
+ * application must consume and ignore further triggers (488.1 2.11.5).
  */
 gpib_status_t gpib_poll_df_event(gpib_context_t *ctx, gpib_df_event_t *ev);
 
@@ -442,15 +475,15 @@ gpib_status_t gpib_device_local(gpib_context_t *ctx);
 
 /**
  * Device role: set the status byte (without B6; the core ORs the RQS bit
- * from the SR function during the serial-poll SPAS send). Combined with
- * gpib_device_service_request it forms the 488.2 status reporting model.
+ * from the SR function during the serial-poll SPAS send). Use
+ * gpib_4882_publish for the synchronized 488.2 status model.
  */
 gpib_status_t gpib_device_set_stb(gpib_context_t *ctx, uint8_t stb);
 
 /**
  * Device role: request/release service (rsv local message of the SR
  * function); asserts the SRQ line while the request stands and the poll
- * has not yet read us out.
+ * has not yet read us out. Selects direct 488.1 control of rsv.
  */
 gpib_status_t gpib_device_service_request(gpib_context_t *ctx, bool rsv);
 

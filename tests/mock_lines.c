@@ -99,9 +99,8 @@ static void ins_apply(mock_instrument_t *m) {
         if (m->sh.state == GPIB_SH_SGNS) {
             vbus_drive_dio(m->bus, m->id, m->tx_byte);
         } /* SDYS/STRS: hold the last driven value (stability) */
-    } else if (!m->pp_driving_dio) {
-        /* Do not release DIO while PPAS is driving the PPR bit: the SH
-         * is idle (SIDS) during IDY, but the PP function owns DIO. */
+    } else {
+        /* The talker and PPR have separate drivers in vbus. */
         vbus_release_dio(m->bus, m->id);
     }
     if (m->sh.state == GPIB_SH_SIDS || m->sh.state == GPIB_SH_SIWS) {
@@ -143,9 +142,7 @@ static void ins_round(mock_instrument_t *m) {
     if (ifc) {
         /* IFC resets the INTERFACE functions within t4 (488.1): talker/
          * listener idle, serial-poll pair disarmed, SPAS aborted. The
-         * device's local rsv and pending STB are DEVICE state, not
-         * interface state: the SR function returns to NPRS and re-raises
-         * SRQ from rsv on the next rounds (488.1 2.9). */
+         * SR function has no IFC reset. Evaluate it with SPAS inactive. */
         m->talker.state = GPIB_T_TIDS;
         m->talker.sp = GPIB_T_SPIS;
         m->addr.lads = false;
@@ -153,9 +150,10 @@ static void ins_round(mock_instrument_t *m) {
         m->ah.state = GPIB_AH_AIDS;
         m->sh.state = GPIB_SH_SIDS;
         m->dav = false;
-        gpib_sr_init(&m->sr); /* NPRS; rsv re-asserts SRQ if still armed */
-        gpib_pp_init(&m->pp, m->pp.capable); /* IFC disarms PP too */
-        m->pp_driving_dio = false;
+        gpib_sr_in_t si = { .rsv = m->rsv, .spas = false };
+        gpib_sr_out_t so;
+        gpib_sr_step(&m->sr, &si, &so);
+        /* Neither PP group has an IFC transition (Fig. 11). */
         ins_apply(m);
         vbus_tick(m->bus);
         m->now_us++;
@@ -195,7 +193,8 @@ static void ins_round(mock_instrument_t *m) {
                 if (cmd.cls == GPIB_CMD_GET && m->addr.lads) {
                     m->dt_triggers++;
                 }
-                if (cmd.cls == GPIB_CMD_DCL) {
+                if (cmd.cls == GPIB_CMD_DCL ||
+                    (cmd.cls == GPIB_CMD_SDC && m->addr.lads)) {
                     m->dc_clears++;
                 }
                 /* PP1 (2.9): every accepted ATN byte. Group B needs the
@@ -259,7 +258,7 @@ static void ins_round(mock_instrument_t *m) {
     m->tx_with_eoi = false;
     if (!atn && m->talker.state == GPIB_T_SPAS && m->stb_pending) {
         m->tx_active = true;
-        m->tx_byte = (uint8_t)(m->stb |
+        m->tx_byte = (uint8_t)((m->stb & 0xBFu) |
             ((m->sr.state == GPIB_SR_APRS) ? 0x40u : 0x00u));
     } else if (!atn &&
                (m->talker.state == GPIB_T_TADS ||
@@ -375,12 +374,7 @@ static void l_drive(void *user, const gpib_line_drive_t *req) {
 
 static void l_drive_data(void *user, const uint8_t *dio) {
     mock_instrument_t *m = &self(user)->ins;
-    (void)m; /* CORE_ID is the fixed core participant on this bus */
-    if (dio != NULL) {
-        vbus_drive_dio(self(user)->ins.bus, CORE_ID, *dio);
-    } else {
-        vbus_release_dio(self(user)->ins.bus, CORE_ID);
-    }
+    vbus_port_data(m->bus, CORE_ID, dio);
 }
 
 void mock_lines_init(mock_line_port_t *p) {
@@ -393,7 +387,7 @@ void mock_lines_init(mock_line_port_t *p) {
     gpib_sh_init(&p->ins.sh);
     gpib_ah_init(&p->ins.ah);
     gpib_addr_init(&p->ins.addr, 6); /* the instrument lives at address 6 */
-    gpib_talker_init(&p->ins.talker, 6, true, false); /* T2-style */
+    gpib_talker_init(&p->ins.talker, 6, true, true); /* T6-style */
     gpib_sr_init(&p->ins.sr);
     p->base.name = "mock-lines";
     p->base.arm = l_arm;
@@ -417,7 +411,7 @@ void mock_lines_add_second(mock_line_port_t *p, uint8_t addr) {
     gpib_sh_init(&s->sh);
     gpib_ah_init(&s->ah);
     gpib_addr_init(&s->addr, addr);
-    gpib_talker_init(&s->talker, addr, true, false);
+    gpib_talker_init(&s->talker, addr, true, true);
     gpib_sr_init(&s->sr);
     vbus_attach_as(s->bus, INS2_ID);
     p->has_second = true;

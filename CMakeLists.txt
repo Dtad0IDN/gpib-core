@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+option(GPIB_CFG_4882_4K "Use 4096-byte Module E input and output buffers" OFF)
 set(GPIB_ROLE "CONTROLLER" CACHE STRING "Compile-time role: CONTROLLER or DEVICE")
 set_property(CACHE GPIB_ROLE PROPERTY STRINGS CONTROLLER DEVICE)
 
@@ -18,11 +19,16 @@ set(GPIB_CORE_SRCS
     src/proto.c
     src/lineexec.c
     src/mod4882.c
+    src/codec4882.c
+    src/protocols.c
     src/epoch.c
     src/port_null.c)
 
 add_library(gpibcore STATIC ${GPIB_CORE_SRCS})
 target_include_directories(gpibcore PUBLIC include)
+if(GPIB_CFG_4882_4K)
+    target_compile_definitions(gpibcore PUBLIC GPIB_CFG_4882_4K)
+endif()
 target_compile_definitions(gpibcore PUBLIC GPIB_CFG_ROLE=GPIB_ROLE_${GPIB_ROLE})
 
 if(MSVC)
@@ -61,6 +67,20 @@ add_executable(test_s1
     tests/test_rldcdt.c
     tests/test_m4882.c
     tests/test_s2oracle.c
+    tests/test_handshake.c
+    tests/test_addressing.c
+    tests/test_service.c
+    tests/test_parallel_poll.c
+    tests/test_controller.c
+    tests/test_section16.c
+    tests/test_section17.c
+    tests/test_messages.c
+    tests/test_common.c
+    tests/test_async.c
+    tests/test_status.c
+    tests/test_sync.c
+    tests/test_buffers.c
+    tests/test_remote.c
     tests/test_optfeatures.c
     tests/oracle_peer.c
     tests/test_oracle.c
@@ -82,6 +102,12 @@ endif() # TST-01 controller-role gate around test_s1
 # controller (test_devmode selects its surface via DEVLINE_DEVICE_BUILD).
 add_executable(test_device ${GPIB_CORE_SRCS}
     tests/test_device_main.c
+    tests/test_async.c
+    tests/test_status.c
+    tests/test_sync.c
+    tests/test_buffers.c
+    tests/test_remote.c
+    tests/mock_bus.c
     tests/test_devmode.c
     tests/mock_ctrl.c
     tests/vbus.c)
@@ -145,6 +171,28 @@ if(GPIB_ROLE STREQUAL "CONTROLLER")
 # R9 §4 / Rev10 §5: the oracle target runs EXACTLY the oracle suite
 # (--suite selects one suite; a numeric argument would run the first N
 # and reintroduce masking by earlier failures).
+add_test(NAME s2oracle COMMAND test_s1 --suite s2oracle)
+add_test(NAME handshake COMMAND test_s1 --suite handshake)
+add_test(NAME addressing COMMAND test_s1 --suite addressing)
+add_test(NAME service COMMAND test_s1 --suite service)
+add_test(NAME parallel_poll COMMAND test_s1 --suite parallel_poll)
+add_test(NAME controller COMMAND test_s1 --suite controller)
+add_test(NAME async COMMAND test_s1 --suite async)
+add_test(NAME section16 COMMAND test_s1 --suite section16)
+add_test(NAME section17 COMMAND test_s1 --suite section17)
+add_test(NAME messages COMMAND test_s1 --suite messages)
+add_test(NAME common COMMAND test_s1 --suite common)
+add_test(NAME status COMMAND test_s1 --suite status)
+add_test(NAME sync COMMAND test_s1 --suite sync)
+add_test(NAME buffers COMMAND test_s1 --suite buffers)
+add_test(NAME remote COMMAND test_s1 --suite remote)
 add_test(NAME oracle COMMAND test_s1 --suite oracle)
 add_test(NAME stress COMMAND test_s1 --suite stress)
+endif()
+
+# These executables compile the core sources directly.
+if(GPIB_CFG_4882_4K)
+    foreach(tgt test_device matrix_c_full matrix_c_min matrix_d_full matrix_d_min test_bigcfg)
+        target_compile_definitions(${tgt} PRIVATE GPIB_CFG_4882_4K)
+    endforeach()
 endif()

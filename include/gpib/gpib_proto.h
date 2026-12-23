@@ -89,7 +89,7 @@ static inline uint8_t gpib_mk_ppe(uint8_t sense, uint8_t dio_line) {
  * talk-addresses the device; MTA(other) untalks the previous talker and
  * leaves listeners untouched; MLA(other) does NOT unlisten (multiple
  * simultaneous listeners are legal, this is the write_many basis).
- * Secondary addressing (TE/LE) is pending. */
+ * This helper models primary T6/L4 only. Use the paired FSMs for TE/LE. */
 
 typedef enum gpib_addr_event {
     GPIB_AE_NONE = 0,
@@ -142,10 +142,10 @@ typedef struct gpib_talker {
     gpib_t_state_t state;
     gpib_t_sp_state_t sp;
     gpib_t_sec_state_t sec;  /* TE pair: TPIS/TPAS */
-    bool secondary_capable;  /* TE5-TE8; plain T when false */
+    bool secondary_capable;  /* TE1-TE8; plain T when false */
     uint8_t own_secondary;   /* MSA(n) that completes our addressing */
     bool serial_poll_capable; /* T1/T2/T5/T6 */
-    bool unaddr_on_mla;       /* T5-T8 */
+    bool unaddr_on_mla;       /* T5-T8 or TE5-TE8 */
     uint8_t own_primary;
 } gpib_talker_t;
 
@@ -155,6 +155,7 @@ typedef struct gpib_t_in {
     bool ton;          /* local talk-only (permanently false for T2/T4/T6/T8) */
     bool cmd_valid;    /* one interface command accepted in ACDS this step */
     gpib_ifcmd_t cmd;
+    bool lpas; /* LE primary state before this byte, for TE5-TE8 */
 } gpib_t_in_t;
 
 typedef struct gpib_t_out {
@@ -189,9 +190,9 @@ typedef enum gpib_l_sec_state {
 typedef struct gpib_listener {
     gpib_l_state_t state;
     gpib_l_sec_state_t sec;  /* LE pair: LPIS/LPAS */
-    bool secondary_capable;  /* LE3-LE4; plain L when false */
+    bool secondary_capable;  /* LE1-LE4; plain L when false */
     uint8_t own_secondary;   /* MSA(n) that completes our addressing */
-    bool unaddr_on_mta; /* L3/L4 subset feature */
+    bool unaddr_on_mta; /* L3/L4 or LE3/LE4 */
     uint8_t own_primary;
 } gpib_listener_t;
 
@@ -204,6 +205,7 @@ typedef struct gpib_l_in {
     bool cacs;
     bool cmd_valid;
     gpib_ifcmd_t cmd;
+    bool tpas; /* TE primary state before this byte, for LE3-LE4 */
 } gpib_l_in_t;
 
 typedef struct gpib_l_out {
@@ -289,11 +291,8 @@ typedef struct gpib_controller {
     bool ifc_hold;
     uint64_t ren_deadline;
     bool ren_hold;
-    /* F14: timestamp of the SRAS->SRNS transition -- the moment OUR REN
-     * driver actually released the line. Re-assertion requires
-     * now_us >= ren_released_us + t8_us (REN FALSE >= 100 us, 488.2
-     * 16.2.11 / NAT4882 sre), anchored to the WIRE edge, not to the
-     * repeat of the request. */
+    /* Time of entry to SRIS (initial clock origin 0) or release of
+     * REN. SRNS measures continuous sre separately via ren_deadline. */
     uint64_t ren_released_us;
 } gpib_controller_t;
 
@@ -307,7 +306,7 @@ typedef struct gpib_c_in {
     bool anrs;         /* our acceptor in ANRS */
     bool sdys, strs;   /* our source handshake states */
     /* local messages */
-    bool send_tct;     /* we are sending TCT from CACS (transfer away) */
+    bool send_tct;     /* local TCT byte presented to the interface (ACDS equivalent) */
     bool gts, tcs, tca, rpp, rsc, sic, sre;
     uint64_t now_us;
     uint32_t t6_us, t7_us, t8_us, t9_us, t10_us;
@@ -347,7 +346,8 @@ typedef struct gpib_rl_in {
     bool rtl;         /* local return-to-local request (must not be steady) */
     bool lads;        /* listener addressed (or LE addressed) */
     bool cmd_valid;   /* one interface command accepted in ACDS this step */
-    gpib_ifcmd_t cmd; /* MLA / LLO / GTL candidates */
+    gpib_ifcmd_t cmd; /* GPIB_CMD_MLA here means a matched local address.
+                       * For LE supply MSA with LPAS as MLA (Fig. 10). */
 } gpib_rl_in_t;
 
 typedef struct gpib_rl_out {
@@ -406,16 +406,15 @@ void gpib_dt_step(gpib_dt_t *dt, const gpib_dt_in_t *in, gpib_dt_out_t *out);
  * Verified against docs/norms/IEEE_488_1_1987_PP.md (Fig. 11, Tables
  * 24-27). TWO independent state groups:
  *   Group A (response):  PPIS --[PPE&&PACS&&ACDS]--> PPSS --[ATN&&IDY]-->
- *     PPAS --[!ATN||!IDY]--> PPSS (all within t5).
+ *     PPAS --[!ATN||!IDY]--> PPSS (t5 on PPAS entry and exit).
  *   Group B (configure): PUCS --[PPC&&LADS&&ACDS]--> PACS
  *     --[PCG&&!PPC&&ACDS]--> PUCS.
  * PP1 (Table 27) includes the remote PPE/PPD arcs and excludes lpe;
  * PP0 = not capable. In PPAS the assigned PPR line is driven TRUE iff
  * ist == S (Table 25 / 2.9.3.3); ist != S sends passive false. PPU
  * unconfigures without PACS; PPE/PPD are honored only in PACS (PUCS
- * "shall ignore any PPE or PPD messages", 2.9.3.4). DCL has NO PP arc
- * in 2.9; IFC reset of PP comes from the IFC section ([P] extract
- * pending, see the mock's IFC handler). */
+ * "shall ignore any PPE or PPD messages", 2.9.3.4). IFC preserves both
+ * groups. DCL closes PACS as a primary command but preserves PPSS. */
 
 typedef enum gpib_pp_state {
     GPIB_PP_PPIS = 0, /* idle: not configured */

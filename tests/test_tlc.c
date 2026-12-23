@@ -82,6 +82,9 @@ static void talker_mla_unaddress_subset(void) {
     CHECK(t5.state == GPIB_T_TADS);
     in.cmd = cmd_of(GPIB_CMD_MLA, 3);
     gpib_talker_step(&t5, &in, &out);
+    CHECK(t5.state == GPIB_T_TADS && !out.talk_released);
+    in.cmd = cmd_of(GPIB_CMD_MLA, OWN);
+    gpib_talker_step(&t5, &in, &out);
     CHECK(t5.state == GPIB_T_TIDS);
     CHECK(out.talk_released);
 }
@@ -245,7 +248,7 @@ static void ctrl_fill(gpib_c_in_t *in, uint64_t now) {
     in->now_us = now;
     in->t6_us = 2u;
     in->t7_us = 2u;
-    in->t8_us = 100u;
+    in->t8_us = 101u;
     in->t9_us = 2u;
     in->t10_us = 2u;
 }
@@ -421,13 +424,13 @@ static void ctrl_ren(void) {
     in.rsc = true;
     in.sre = true;
     gpib_controller_step(&c, &in, &out);
-    CHECK(c.ren == GPIB_C_SRNS); /* T8 stability gate */
+    CHECK(c.ren == GPIB_C_SRIS); /* T8 stability gate */
     in.now_us += 50;
-    gpib_controller_step(&c, &in, &out); /* window starts here */
-    CHECK(c.ren == GPIB_C_SRNS);
-    in.now_us += 40; /* 40 < T8 since window start */
     gpib_controller_step(&c, &in, &out);
-    CHECK(c.ren == GPIB_C_SRNS);
+    CHECK(c.ren == GPIB_C_SRIS);
+    in.now_us += 40; /* 90 < T8 in SRIS */
+    gpib_controller_step(&c, &in, &out);
+    CHECK(c.ren == GPIB_C_SRIS);
     in.now_us += 70; /* >= T8 since window start */
     gpib_controller_step(&c, &in, &out);
     CHECK(c.ren == GPIB_C_SRAS);
@@ -453,24 +456,23 @@ static void ctrl_ren(void) {
         }
         CHECK(p.ren == GPIB_C_SRAS); /* NOT stuck: deadline reachable */
         CHECK(pout.ren_assert);
-        /* M09/M24 mutation kill: T8 must be STRICTLY greater than 100 us.
-         * The FSM gate is >=, the strictness comes from the FED value
-         * (the sequencer feeds GPIB_CFG_T8_STRICT_US = 101); the vector
-         * feeds 101 exactly like production and probes the edge: at
-         * released+100 still SRNS, at released+101 SRAS. */
+        /* In SRNS count T8 from the new sre request (2.12.3.18). */
         uint32_t t8_saved = pin.t8_us;
-        pin.t8_us = 101u; /* as the sequencer feeds (GPIB_CFG_T8_STRICT) */
+        pin.t8_us = 101u;
         pin.sre = false;
         pin.now_us = 1000u;
-        gpib_controller_step(&p, &pin, &pout); /* SRAS -> SRNS, stamp */
+        gpib_controller_step(&p, &pin, &pout);
         CHECK(p.ren == GPIB_C_SRNS);
         pin.sre = true;
-        pin.now_us = 1100u; /* exactly 100 us since the release edge */
+        pin.now_us = 1100u;
         gpib_controller_step(&p, &pin, &pout);
-        CHECK(p.ren == GPIB_C_SRNS); /* boundary: not yet -- need >100 */
-        pin.now_us = 1101u;
+        CHECK(p.ren == GPIB_C_SRNS);
+        pin.now_us = 1200u;
         gpib_controller_step(&p, &pin, &pout);
-        CHECK(p.ren == GPIB_C_SRAS); /* 101 us: asserted */
+        CHECK(p.ren == GPIB_C_SRNS);
+        pin.now_us = 1201u;
+        gpib_controller_step(&p, &pin, &pout);
+        CHECK(p.ren == GPIB_C_SRAS);
         CHECK(pout.ren_assert);
         pin.t8_us = t8_saved;
     }

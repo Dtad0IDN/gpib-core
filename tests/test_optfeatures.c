@@ -26,7 +26,7 @@ static void te_secondary_addressing(void) {
     in.atn = true;
     in.cmd_valid = true;
 
-    gpib_talker_init_ex(&t, 5, true, false, true, 3); /* TE5-style */
+    gpib_talker_init_ex(&t, 5, true, false, true, 3); /* TE2-style */
     /* 1. MTA(5) arms TPAS. */
     in.cmd = cmd_of(GPIB_CMD_MTA, 5);
     gpib_talker_step(&t, &in, &out);

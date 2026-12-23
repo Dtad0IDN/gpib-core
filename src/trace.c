@@ -13,12 +13,12 @@ void gpib_trace_write(struct gpib_context *ctx, uint16_t kind, uint16_t a,
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) {
         return;
     }
-    gpib_trace_event_t *slot = &ctx->trace[ctx->trace_head];
-    slot->ts_us = ctx->port->now_us(ctx->port->user);
-    slot->kind = kind;
-    slot->a = a;
-    slot->b = b;
-    slot->c = c;
+    size_t i = ctx->trace_head;
+    ctx->trace.ts_us[i] = ctx->port->now_us(ctx->port->user);
+    ctx->trace.tag[i].kind = kind;
+    ctx->trace.tag[i].a = a;
+    ctx->trace.tag[i].b = b;
+    ctx->trace.c[i] = c;
     ctx->trace_head = (ctx->trace_head + 1u) % GPIB_CFG_TRACE_EVENTS;
     if (ctx->trace_count < GPIB_CFG_TRACE_EVENTS) {
         ctx->trace_count++;
@@ -54,7 +54,14 @@ gpib_status_t gpib_trace_dump(gpib_context_t *ctx, gpib_trace_event_t *events,
     size_t oldest = (ctx->trace_head + GPIB_CFG_TRACE_EVENTS - ctx->trace_count) %
                     GPIB_CFG_TRACE_EVENTS;
     for (size_t i = 0; i < want; i++) {
-        events[i] = ctx->trace[(oldest + i) % GPIB_CFG_TRACE_EVENTS];
+        size_t pos = (oldest + i) % GPIB_CFG_TRACE_EVENTS;
+        /* Clear public record padding for reproducible binary dumps. */
+        memset(&events[i], 0, sizeof(events[i]));
+        events[i].ts_us = ctx->trace.ts_us[pos];
+        events[i].kind = ctx->trace.tag[pos].kind;
+        events[i].a = ctx->trace.tag[pos].a;
+        events[i].b = ctx->trace.tag[pos].b;
+        events[i].c = ctx->trace.c[pos];
     }
     *n = want;
     return GPIB_OK;
@@ -82,6 +89,7 @@ gpib_status_t gpib_trace_dump(gpib_context_t *ctx, gpib_trace_event_t *events,
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) {
         return GPIB_INVALID_HANDLE;
     }
+    (void)cap;
     *n = 0;
     return GPIB_OK;
 }

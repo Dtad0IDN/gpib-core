@@ -46,6 +46,7 @@ bool vbus_level(const vbus_t *b, vbus_line_t line); /* wired-OR */
  * CONTENTION even when the values match (T07: identical bytes from two
  * talkers used to pass silently). Crossing into the PP domain (or vice
  * versa) is a contention as well. */
+void vbus_port_data(vbus_t *b, int id, const uint8_t *dio);
 void vbus_drive_dio(vbus_t *b, int id, uint8_t value);
 void vbus_release_dio(vbus_t *b, int id);
 /* Parallel-poll domain: wired-OR semantics -- every configured PPAS

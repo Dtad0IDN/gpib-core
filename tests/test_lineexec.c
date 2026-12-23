@@ -402,9 +402,8 @@ static void e2e_07_stop_conditions(void) {
     }
 }
 
-/* E2E-08: TE/LE secondary addressing end to end - the controller
- * addresses the instrument with MLA(6)+SAD(2) and the data flows;
- * MLA(6) alone (without SAD) does NOT reach the device. */
+/* E2E-08 checks emission of MLA(6)+SAD(2) with a primary-only
+ * instrument. Actual LE selection is tested by dv_addressing. */
 static void e2e_08_secondary_addressing(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     mock_line_port_t port;

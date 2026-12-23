@@ -143,6 +143,10 @@ typedef struct gpib_port {
      * Each read_lines call advances the simulated bus by one exchange. */
     bool (*read_lines)(void *user, gpib_line_snap_t *out);
     void (*drive)(void *user, const gpib_line_drive_t *req);
+    /* For a PP1 responder during IDY (sampled ATN + EOI), the byte is
+     * an open-collector assertion mask: leave every zero bit passive.
+     * NULL releases all owned DIO drivers even after IDY has ended.
+     * See IEEE 488.1-1987 3.3.1. */
     void (*drive_data)(void *user, const uint8_t *dio); /* NULL = release */
     void *user;
 } gpib_port_t;
