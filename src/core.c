@@ -51,15 +51,14 @@ static void wipe(struct gpib_context *ctx) {
 
 /* (Re)configure the addressing functions from ctx->own_address (F11):
  * every automaton that keys on the own address must move together --
- * a stale mirror would keep answering on the OLD address. Also the
- * IFC reset path (F01): the interface functions return to their pon
- * configuration, which includes the own-address setup. */
+ * a stale mirror would keep answering on the OLD address. IFC is
+ * distinct from power-on and does not reconfigure these functions. */
 void gpib_apply_own_address(struct gpib_context *ctx) {
     bool has_sec = ctx->own_address.secondary_present &&
                    ctx->own_address.secondary <= 30u; /* A-01: SAD(31)=0x7F is not MSA */
     gpib_addr_init(&ctx->line.addr, ctx->own_address.primary);
     gpib_talker_init_ex(&ctx->line.tk,
-        ctx->own_address.primary, true, false,
+        ctx->own_address.primary, true, true,
         has_sec, ctx->own_address.secondary);
     gpib_listener_init_ex(&ctx->line.ln,
         ctx->own_address.primary, true,
@@ -83,6 +82,11 @@ gpib_status_t gpib_init(gpib_context_t *ctx, const gpib_init_params_t *params) {
     if (ctx->storage_fingerprint != GPIB_STORAGE_FINGERPRINT) {
         return GPIB_INVALID_ARGUMENT; /* storage/core profile mismatch */
     }
+#if GPIB_CFG_ROLE == GPIB_ROLE_DEVICE
+    if (params->system_controller) {
+        return GPIB_UNSUPPORTED; /* C0 cannot drive IFC or REN */
+    }
+#endif
     if (!gpib_address_supported(&params->own_address)) {
         return GPIB_UNSUPPORTED_ADDRESSING; /* config unchanged */
     }
@@ -98,7 +102,7 @@ gpib_status_t gpib_init(gpib_context_t *ctx, const gpib_init_params_t *params) {
     ctx->system_controller = params->system_controller;
     ctx->own_address = params->own_address;
     ctx->port = (params->port != NULL) ? params->port : &gpib_null_port;
-    /* Device-role function FSMs: T2-style talker (serial poll capable),
+    /* Device-role function FSMs: T6-style talker (poll and own MLA),
      * L4-style listener (unaddress on own MTA). When the own address
      * carries a secondary, the TE/LE extended pairs are armed. */
     gpib_apply_own_address(ctx);
@@ -150,6 +154,9 @@ gpib_status_t gpib_start(gpib_context_t *ctx) {
          * walks CIDS -> CADS -> CACS via SIAS during the first process
          * rounds; actions dispatch only once CIC is held. */
         ctx->ifc_request = true;
+        if (gpib_line_mode(ctx)) {
+            ctx->line.ctrl.ren_released_us = ctx->port->now_us(ctx->port->user);
+        }
     }
 #endif
     ctx->lifecycle = GPIB_LC_RUNNING;
@@ -258,21 +265,16 @@ gpib_status_t gpib_process(gpib_context_t *ctx) {
             if (ctx->action.state == (uint8_t)GPIB_ACTION_EMPTY ||
                 ctx->action.state == (uint8_t)GPIB_ACTION_RESULT_ACCOUNTED) {
                 if (!gpib_executor_try_publish(ctx)) {
-                    if (ctx->line.seq != (uint8_t)GPIB_LSEQ_IDLE) {
-                        /* Sequencer still busy (e.g. LISTEN_CMDS after an
-                         * external ATN steal): keep exchanging on the bus. */
-                        gpib_lineexec_step(ctx);
-                        continue;
-                    }
                     if (gpib_line_mode(ctx)) {
-                        /* AUD-17: drain the mandatory event queue BEFORE
-                         * the idle observation -- HISTORY_LOST and
-                         * untagged port facts must be processed between
-                         * operations, not only with an ACTIVE action. */
-                        gpib_executor_pump_events(ctx,
-                            GPIB_CFG_PROCESS_BUDGET);
-                        /* Idle bus observation: keep the SRQ monitor and
-                         * the simulated peers progressing. */
+                        /* DEV_WAIT and LISTEN_CMDS can outlive a block.
+                         * Drain short edges there as well as in IDLE.
+                         * HISTORY_LOST has already withdrawn the drivers. */
+                        if (!gpib_executor_pump_events(ctx, GPIB_CFG_PROCESS_BUDGET))
+                            break;
+                        if (ctx->line.seq != (uint8_t)GPIB_LSEQ_IDLE) {
+                            gpib_lineexec_step(ctx);
+                            continue;
+                        }
                         gpib_lineexec_poll_idle(ctx);
                         break;
                     }
@@ -392,6 +394,7 @@ gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address) {
     if (ctx->lifecycle != GPIB_LC_INITIALIZED && ctx->lifecycle != GPIB_LC_RUNNING) {
         return GPIB_INVALID_STATE;
     }
+    if (ctx->line.protocol_busy) return GPIB_BUSY_RESOURCES;
     if (!gpib_address_supported(&address)) {
         return GPIB_UNSUPPORTED_ADDRESSING; /* active config untouched */
     }
@@ -402,6 +405,7 @@ gpib_status_t gpib_set_address(gpib_context_t *ctx, gpib_address_t address) {
          * in-flight handshake references the current address state. */
         return GPIB_BUSY_RESOURCES;
     }
+    if (ctx->line.tcs) return GPIB_BUSY_RESOURCES;
     if (ctx->line.rx_session_open) {
         /* R6-03: an OPEN READ stream holds the addressing latched in the
          * remote talker/listener pair -- re-addressing ourselves between
@@ -483,6 +487,7 @@ gpib_status_t gpib_device_service_request(gpib_context_t *ctx, bool rsv) {
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) {
         return GPIB_INVALID_HANDLE;
     }
+    ctx->sr_mode = GPIB_RSV_DIRECT;
     ctx->device_rsv = rsv;
     return GPIB_OK;
 }
@@ -525,6 +530,7 @@ gpib_status_t gpib_remote_enable(gpib_context_t *ctx, bool enable) {
          * effect, misleading the diagnostics. */
         return GPIB_INVALID_STATE;
     }
+    if (ctx->line.protocol_busy) return GPIB_BUSY_RESOURCES;
     ctx->ren_request = enable;
     return GPIB_OK;
 }
@@ -638,6 +644,7 @@ gpib_status_t gpib_get_fault_snapshot(gpib_context_t *ctx,
     out->srq_events = ctx->srq_events;
     out->dropped_stale_events = ctx->dropped_stale_events;
     out->device_events_dropped = ctx->dev_evt_dropped;
+    out->df_events_dropped = ctx->df_evt_dropped;
     out->command_valid = ctx->action.command_valid;
     out->command_byte = ctx->action.command_byte;
     out->snapshot_valid = true; /* host model data is self-consistent */

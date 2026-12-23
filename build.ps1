@@ -1,23 +1,25 @@
 # Build and run the S1/S2 host tests with MinGW GCC (no CMake required).
-# Produces SIX binaries:
+# Produces SEVEN binaries:
 #   test_s1      - Controller-role full suite (default profile)
 #   test_device  - Device-role build: smoke + device-line E2E
 #   matrix_c_full / matrix_c_min / matrix_d_full / matrix_d_min
 #                - the 4-configuration CI matrix (role x profile) with the
 #                  mandatory-subset parity test and the G-MEM RAM report.
+param([switch]$Messages4K)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 New-Item -ItemType Directory -Force -Path build | Out-Null
 
-$src = @('src\core.c','src\submit.c','src\results.c','src\ledger.c','src\executor.c','src\trace.c','src\proto.c','src\lineexec.c','src\mod4882.c','src\epoch.c','src\port_null.c')
+$src = @('src\core.c','src\submit.c','src\results.c','src\ledger.c','src\executor.c','src\trace.c','src\proto.c','src\lineexec.c','src\mod4882.c','src\codec4882.c','src\protocols.c','src\epoch.c','src\port_null.c')
 $warn = @('-std=c11','-O2','-Wall','-Wextra','-Wpedantic','-Werror','-Wshadow','-Wundef','-Iinclude')
+if ($Messages4K) { $warn += '-DGPIB_CFG_4882_4K' }
 $min = @('-DGPIB_CFG_MAX_OPERATIONS=2','-DGPIB_CFG_MAX_BLOCKS=2','-DGPIB_CFG_TRACE_EVENTS=8','-DGPIB_CFG_DEVICE_EVENTS=2','-DGPIB_CFG_PROCESS_BUDGET=4')
 
 # Controller-role full suite
 gcc @warn @src `
     tests\test_main.c tests\test_addr.c tests\test_lifecycle.c tests\test_ledger.c tests\test_txn.c `
     tests\test_mbx.c tests\test_emergency.c tests\test_stream.c tests\test_vbus.c tests\test_trace.c tests\test_deadline.c `
-    tests\test_interleave.c tests\test_litmus.c tests\test_proto.c tests\test_linesim.c tests\test_lineexec.c tests\test_tlc.c tests\test_spoll.c tests\test_devmode.c tests\test_dualcore.c tests\test_rldcdt.c tests\test_m4882.c tests\test_s2oracle.c tests\test_optfeatures.c tests\oracle_peer.c tests\test_oracle.c tests\test_stress.c `
+    tests\test_interleave.c tests\test_litmus.c tests\test_proto.c tests\test_linesim.c tests\test_lineexec.c tests\test_tlc.c tests\test_spoll.c tests\test_devmode.c tests\test_dualcore.c tests\test_rldcdt.c tests\test_m4882.c tests\test_s2oracle.c tests\test_handshake.c tests\test_addressing.c tests\test_service.c tests\test_parallel_poll.c tests\test_controller.c tests\test_section16.c tests\test_section17.c tests\test_messages.c tests\test_common.c tests\test_async.c tests\test_status.c tests\test_sync.c tests\test_buffers.c tests\test_remote.c tests\test_optfeatures.c tests\oracle_peer.c tests\test_oracle.c tests\test_stress.c `
     tests\mock_port.c tests\vbus.c tests\line_sim.c tests\mock_lines.c tests\mock_bus.c `
     -o build\test_s1.exe
 if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -26,7 +28,7 @@ $rc1 = $LASTEXITCODE
 
 # Device-role build: smoke + full device-line E2E against a mock controller
 gcc @warn '-DGPIB_CFG_ROLE=GPIB_ROLE_DEVICE' '-DDEVLINE_DEVICE_BUILD' @src `
-    tests\test_device_main.c tests\test_devmode.c tests\mock_ctrl.c tests\vbus.c `
+    tests\test_device_main.c tests\test_async.c tests\test_status.c tests\test_sync.c tests\test_buffers.c tests\test_remote.c tests\mock_bus.c tests\test_devmode.c tests\mock_ctrl.c tests\vbus.c `
     -o build\test_device.exe
 if ($LASTEXITCODE -ne 0) { exit 1 }
 & .\build\test_device.exe

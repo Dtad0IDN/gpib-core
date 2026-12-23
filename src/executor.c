@@ -13,141 +13,107 @@ bool gpib_action_busy(const struct gpib_context *ctx) {
     return st == (uint8_t)GPIB_ACTION_PUBLISHED || st == (uint8_t)GPIB_ACTION_ACTIVE;
 }
 
-/**
- * @brief Pick the next queued block by FIFO sequence and dispatch it.
- * @param ctx Instance context.
- * @return true if an action was published.
- * @note Dispatch order is submit-order (R17-01), not physical slot.
- *       Session ownership arbitrates foreign txns (N11-01).
- */
+/* Prefer the lowest eligible transaction slot. When the single action
+ * slot is free, an OPEN transaction's nonterminal blocks are queued.
+ * A READ waiting for its next buffer has all accepted blocks terminal. */
+static int next_transaction(const struct gpib_context *ctx) {
+    for (int i = 0; i < GPIB_CFG_MAX_OPERATIONS; i++) {
+        const struct gpib_txn_record *t = &ctx->txn[i];
+        if (t->state != TXN_OPEN || t->blocks_terminal == t->block_count) {
+            continue;
+        }
+        if (ctx->stop_request.active &&
+            (ctx->stop_request.txn_slot == STOP_TARGET_ALL ||
+             ctx->stop_request.txn_slot == i)) {
+            continue;
+        }
+        /* N11-01: an open READ owns the bus even between buffers. */
+        if (ctx->line.rx_session_open &&
+            (ctx->line.rx_session_slot != i ||
+             ctx->line.rx_session_gen != t->generation)) {
+            continue;
+        }
+        return i;
+    }
+    return -1;
+}
+
+/* R17-01 / A12: submit assigns consecutive sequence numbers. While
+ * the transaction is OPEN, completion removes only the FIFO head. ACK
+ * may recycle its physical slot but leaves both counters unchanged.
+ * Unsigned subtraction recovers the head even across UINT32_MAX. */
+static int next_queued_block(const struct gpib_context *ctx, int slot) {
+    const struct gpib_txn_record *t = &ctx->txn[slot];
+    uint32_t pending = (uint32_t)(t->block_count - t->blocks_terminal);
+    uint32_t head = t->next_block_seq - pending;
+
+    for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; i++) {
+        const struct gpib_block_record *b = &ctx->block[i];
+        if (b->state == BLOCK_CORE_QUEUED && b->txn_slot == slot &&
+            b->txn_generation == t->generation && b->queued.txn_seq == head) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/** @brief Publish at most one action, leaving the ledger intact on a miss. */
 bool gpib_executor_try_publish(struct gpib_context *ctx) {
-    if (gpib_action_busy(ctx)) {
+    if (gpib_action_busy(ctx) || ctx->line.tcs) {
         return false;
     }
     if (ctx->action.state == (uint8_t)GPIB_ACTION_QUIESCED) {
         return false; /* must be accounted before the slot is reusable */
     }
+    int slot = next_transaction(ctx);
+    if (slot < 0) {
+        return false;
+    }
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    bool standby = ctx->txn[slot].kind == GPIB_REQ_DEV_TX ||
+                   ctx->txn[slot].kind == GPIB_REQ_DEV_RX;
     if (gpib_line_mode(ctx) &&
-        (ctx->line.ctrl.main == GPIB_C_CIDS ||
-         ctx->line.ctrl.ifc == GPIB_C_SIAS || ctx->ifc_request)) {
+        ((standby ? ctx->line.ctrl.main == GPIB_C_CADS :
+         (ctx->line.ctrl.main != GPIB_C_CACS &&
+          ctx->line.ctrl.main != GPIB_C_CSBS &&
+          !(ctx->line.ctrl.main == GPIB_C_CAWS &&
+            ctx->txn[slot].kind == GPIB_REQ_PPOLL))) ||
+         ctx->line.ctrl.ifc == GPIB_C_SIAS || ctx->ifc_request ||
+         ctx->line.sc_ifc_last)) {
         return false;
     }
 #endif
-    /* PERF (weak-MCU): short-circuit the common idle case -- the scan
-     * below is O(MAX_OPERATIONS x MAX_BLOCKS) even when nothing is
-     * queued. A single pass counts OPEN txns with a CORE_QUEUED block
-     * and falls through only when work exists. */
-    {
-        bool has_work = false;
-        for (int t = 0; t < GPIB_CFG_MAX_OPERATIONS && !has_work; t++) {
-            if (ctx->txn[t].state != TXN_OPEN) {
-                continue;
-            }
-            for (int b = 0; b < GPIB_CFG_MAX_BLOCKS; b++) {
-                if (ctx->block[b].state == BLOCK_CORE_QUEUED) {
-                    has_work = true;
-                    break;
-                }
-            }
-        }
-        if (!has_work) {
-            return false;
-        }
+    int b = next_queued_block(ctx, slot);
+    if (b < 0) {
+        return false;
     }
-    for (int t = 0; t < GPIB_CFG_MAX_OPERATIONS; t++) {
-        struct gpib_txn_record *tr = &ctx->txn[t];
-        if (tr->state != TXN_OPEN) {
-            continue;
-        }
-        if (ctx->stop_request.active &&
-            (ctx->stop_request.txn_slot == (uint16_t)t ||
-             ctx->stop_request.txn_slot == STOP_TARGET_ALL)) {
-            continue; /* stopping targets this transaction: no new dispatch */
-        }
-        if (ctx->line.rx_session_open &&
-            (ctx->line.rx_session_slot != (uint16_t)t ||
-             ctx->line.rx_session_gen != tr->generation)) {
-            /* N11-01 (rev11 audit): an OPEN READ stream OWNS the bus
-             * executor until it ends (EOI/stop char/cancel/IFC). A
-             * foreign transaction dispatching mid-stream would assert
-             * ATN against the remote talker, break the one-RECEIVE-per-
-             * response invariant, and the stream would silently resume
-             * later through a SECOND RECEIVE SETUP. Foreign work stays
-             * CORE_QUEUED (backpressure semantics, REQ-026/035); it
-             * dispatches as soon as the stream closes. */
-            continue;
-        }
-        /* R17-01: dispatch by SUBMIT ORDER, not by physical slot. An
-         * ACK frees a low slot mid-stream and a later submit_block
-         * legitimately reuses it; picking the lowest slot reordered
-         * A B C D into A B D C. Scan for the queued block of this
-         * transaction with the LOWEST txn_seq. */
-        {
-            int best = -1;
-            uint32_t best_seq = 0;
-            for (int b = 0; b < GPIB_CFG_MAX_BLOCKS; b++) {
-                struct gpib_block_record *br = &ctx->block[b];
-                if (br->state != BLOCK_CORE_QUEUED ||
-                    br->txn_slot != (uint16_t)t ||
-                    br->txn_generation != tr->generation) {
-                    continue;
-                }
-                /* A12: wrap-safe serial comparison -- an unsigned `<`
-                 * reorders A/B/C into C/A/B once the per-transaction
-                 * sequence crosses UINT32_MAX. The window is bounded by
-                 * MAX_BLOCKS outstanding blocks, far below the serial
-                 * half-space, so the modular difference orders correctly. */
-                if (best < 0 ||
-                    (uint32_t)(best_seq - br->txn_seq) < 0x80000000u) {
-                    best = b;
-                    best_seq = br->txn_seq;
-                }
-            }
-            if (best < 0) {
-                continue;
-            }
-            {
-                int b = best;
-                struct gpib_block_record *br = &ctx->block[b];
-                struct gpib_action *a = &ctx->action;
-                /* Generations never repeat within an instance: monotonic
-                 * increment, so stale tagged events cannot alias a live
-                 * action (MBX-07). */
-                uint16_t gen = a->generation;
-                memset(a, 0, sizeof(*a));
-                /* R17-05: tag=0 is RESERVED (untagged) by the port
-                 * contract -- a wrapping action generation must skip
-                 * zero or a live action becomes indistinguishable
-                 * from untagged events. */
-                gen = (uint16_t)(gen + 1u);
-                if (gen == 0u) {
-                    gen = 1u;
-                }
-                a->generation = gen;
-                a->state = (uint8_t)GPIB_ACTION_PUBLISHED;
-                a->block_slot = (uint16_t)b;
-                a->block_generation = br->generation;
-                a->txn_slot = (uint16_t)t;
-                a->kind = (tr->kind == GPIB_REQ_READ ||
-                           tr->kind == GPIB_REQ_SPOLL ||
-                           tr->kind == GPIB_REQ_DEV_RX)
-                              ? (uint8_t)GPIB_ACTION_RX_BLOCK
-                              : (uint8_t)GPIB_ACTION_TX_BLOCK;
-                a->data = br->data;
-                a->len = br->len;
-                a->deadline_us = tr->deadline_us;
-                /* Per-block capacity: stream-level completion (rx_limit/
-                 * EOI) is decided by the owner in txn_after_block_terminal. */
-                a->limit = br->len;
-                br->state = BLOCK_EXECUTOR_IN_USE; /* dispatch linearization */
-                GPIB_TRACE(ctx, GPIB_TRC_PUBLISH, a->generation, (uint16_t)b,
-                    best_seq);
-                return true;
-            }
-        }
-    }
-    return false;
+
+    struct gpib_block_record *br = &ctx->block[b];
+    const struct gpib_txn_record *tr = &ctx->txn[br->txn_slot];
+    struct gpib_action *a = &ctx->action;
+    /* R17-05: zero is reserved for untagged port events. */
+    uint16_t gen = (uint16_t)(a->generation + 1u);
+    memset(a, 0, sizeof(*a));
+    a->generation = gen == 0u ? 1u : gen;
+    a->state = (uint8_t)GPIB_ACTION_PUBLISHED;
+    a->block_slot = (uint16_t)b;
+    a->block_generation = br->generation;
+    a->txn_slot = br->txn_slot;
+    a->kind = (tr->kind == GPIB_REQ_READ ||
+               tr->kind == GPIB_REQ_RECEIVE ||
+               tr->kind == GPIB_REQ_RECEIVE_RESPONSE ||
+               tr->kind == GPIB_REQ_SPOLL ||
+               tr->kind == GPIB_REQ_DEV_RX)
+                  ? (uint8_t)GPIB_ACTION_RX_BLOCK
+                  : (uint8_t)GPIB_ACTION_TX_BLOCK;
+    a->data = br->data;
+    a->len = br->queued.len;
+    a->deadline_us = tr->deadline_us;
+    /* Stream-level completion is decided by txn_after_block_terminal. */
+    a->limit = br->queued.len;
+    br->state = BLOCK_EXECUTOR_IN_USE; /* dispatch linearization */
+    GPIB_TRACE(ctx, GPIB_TRC_PUBLISH, a->generation, (uint16_t)b, br->queued.txn_seq);
+    return true;
 }
 
 /* Quarantine: mandatory edge history is unrecoverable, so no safe terminal
@@ -201,9 +167,61 @@ static void action_quiesce(struct gpib_context *ctx) {
  * zombie's eventual finish_action accounted a SECOND result into a block
  * slot possibly owned by the NEXT transaction. */
 static void stop_quiesce(struct gpib_context *ctx) {
+    if (ctx->line.tcs ||
+        (ctx->line.ctrl.main != GPIB_C_CIDS &&
+         (ctx->line.seq == GPIB_LSEQ_TAKE_CONTROL ||
+          ctx->line.ctrl.main == GPIB_C_CAWS))) {
+        /* Retire only the action. The local tcs signal belongs to C,
+         * and cannot fall before CAWS (2.12.5). No driver glitch. */
+        ctx->line.seq = GPIB_LSEQ_IDLE;
+        action_quiesce(ctx);
+        return;
+    }
+    if (ctx->line.seq == GPIB_LSEQ_WAIT_REN ||
+        ctx->line.seq == GPIB_LSEQ_RESET_REN) {
+        /* Do not leave an unfulfilled request armed after a timeout.
+         * No command phase has started, so retain the idle drive. */
+        ctx->ren_request = ctx->line.sc_ren;
+        ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
+        action_quiesce(ctx);
+        return;
+    }
+    if (ctx->line.seq == GPIB_LSEQ_DATA_RX &&
+        ctx->txn[ctx->action.txn_slot].kind == GPIB_REQ_DEV_RX &&
+        (ctx->line.ah.state == GPIB_AH_ACDS || ctx->line.ah.state == GPIB_AH_AWNS) &&
+        (ctx->action.stop_cause == GPIB_TERM_CANCELED ||
+         ctx->action.stop_cause == GPIB_TERM_TIMEOUT)) {
+        ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
+        gpib_lineexec_drain_rx(ctx);
+        action_quiesce(ctx);
+        return;
+    }
+    if (ctx->line.seq == GPIB_LSEQ_DEV_WAIT &&
+        (ctx->action.stop_cause == GPIB_TERM_CANCELED ||
+         ctx->action.stop_cause == GPIB_TERM_TIMEOUT)) {
+        /* End the waiting buffer only. An independent command or STB
+         * handshake keeps its drivers until the next idle sample. */
+        ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
+        action_quiesce(ctx);
+        return;
+    }
     ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
     ctx->line.rx_session_open = false; /* C5: a stopped stream is dead */
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    if (gpib_line_mode(ctx) && ctx->line.ctrl.main == GPIB_C_CTRS) {
+        /* TCT is already on the bus. A peer may have taken control
+         * even though common DAC was never observed. Never reassert
+         * ATN on this stop path. An SC can recover through IFC. */
+        ctx->line.ctrl.main = GPIB_C_CIDS;
+        ctx->line.ctrl.main_hold = false;
+        ctx->line.send_tct = false;
+        ctx->action.last_byte_uncertain = true;
+        gpib_sh_init(&ctx->line.sh);
+        ctx->line.sh.require_dac_low = true;
+        gpib_lineexec_release(ctx);
+        action_quiesce(ctx);
+        return;
+    }
     if (gpib_line_mode(ctx) &&
         ctx->line.ctrl.main != GPIB_C_CIDS &&
         (ctx->line.sh.state == GPIB_SH_SDYS ||
@@ -212,14 +230,12 @@ static void stop_quiesce(struct gpib_context *ctx) {
         /* C3/N11-04: a byte cycle is OPEN (SDYS: driven not yet sent,
          * STRS: DAV up awaiting acceptance, SWNS: accepted, cycle not
          * closed). Interrupt via ATN -- the normative controller
-         * takeover: ATN asserted in the SAME drive makes every acceptor
-         * discard the partial cycle (and every source retreat to SIWS);
-         * dropping DAV bare while the acceptor holds NDAC lets it latch
-         * a phantom byte. The ATN line is then HELD by the idle CACS
+         * takeover: request ATN in the SAME drive that drops DAV.
+         * Per 2.12.5 this cannot guarantee what a peer has latched. The ATN line is then HELD by the idle CACS
          * drive (no one-round false gap: we skip the full release and
          * let the idle drive own ATN from the next round on) until the
-         * next control sequence or the off-bus detach. The byte's fate
-         * is UNPROVEN. Hardware note (N11-04): hold width must be
+         * next control sequence or the off-bus detach. Only a byte
+         * still in STRS is unproven. Hold width must be
          * re-verified against real transceivers. */
         gpib_line_drive_t req;
         memset(&req, 0, sizeof(req));
@@ -231,36 +247,28 @@ static void stop_quiesce(struct gpib_context *ctx) {
          * ATN through the whole march instead of dropping it while the
          * FSM is between states. */
         ctx->line.we_drive_atn = true;
-        ctx->action.last_byte_uncertain = true;
         action_quiesce(ctx);
         return;
     }
 #endif /* CONTROLLER */
-    /* Device role (AUD-06) or an idle-byte stop: NO ATN -- ATN belongs
-     * to the CIC alone (488.1 2.12). A device cancels its exchange by
-     * dropping its own drivers; the byte fate is unproven, the CIC
-     * stays in charge of the bus. */
-    if (ctx->line.sh.state == GPIB_SH_SDYS ||
-        ctx->line.sh.state == GPIB_SH_STRS ||
-        ctx->line.sh.state == GPIB_SH_SWNS) {
-        ctx->action.last_byte_uncertain = true;
-    }
+    /* A device releases its own drivers without asserting ATN. */
     gpib_lineexec_release(ctx);
     action_quiesce(ctx);
 }
 
 static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev);
 
-void gpib_executor_pump_events(struct gpib_context *ctx, int budget) {
-    /* AUD-17: idle/queued rounds must still drain the port's mandatory
-     * event queue (HISTORY_LOST, tagged facts) -- the old flow reached
-     * poll_event only with an ACTIVE action, so brief IFC/ATN/SRQ edges
-     * between operations were silently lost. */
+bool gpib_executor_pump_events(struct gpib_context *ctx, int budget) {
     gpib_port_event_t ev;
-    while (budget-- > 0 &&
-           ctx->port->poll_event(ctx->port->user, &ev)) {
+    while (budget-- > 0) {
+        if (!ctx->port->poll_event(ctx->port->user, &ev)) return true;
         consume_event(ctx, &ev);
+        if (ctx->lifecycle != GPIB_LC_RUNNING ||
+            (gpib_action_busy(ctx) && ctx->action.stop_cause != GPIB_TERM_NONE))
+            return false;
     }
+    /* A full batch can still hide a short IFC behind SRQ facts. */
+    return false;
 }
 
 static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev) {
@@ -322,6 +330,7 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
         }
         break;
     case (uint8_t)GPIB_PEVT_IFC:
+        gpib_lineexec_external_ifc(ctx);
         if (a->stop_cause == (uint8_t)GPIB_TERM_NONE) {
             a->stop_cause = (uint8_t)GPIB_TERM_IFC;
         }
@@ -356,13 +365,16 @@ bool gpib_executor_step(struct gpib_context *ctx) {
     struct gpib_action *a = &ctx->action;
     const struct gpib_port *port = ctx->port;
 
-    gpib_port_event_t ev;
-    if (port->poll_event(port->user, &ev)) {
-        consume_event(ctx, &ev);
-        if (a->state == (uint8_t)GPIB_ACTION_QUIESCED) {
-            return false; /* HISTORY_LOST already resolved the action */
-        }
+    bool can_sample = true;
+    if (gpib_line_mode(ctx)) {
+        can_sample = gpib_executor_pump_events(ctx, GPIB_CFG_PROCESS_BUDGET);
+    } else {
+        /* Byte ports interleave one queued fact and one transfer. */
+        gpib_port_event_t ev;
+        if (port->poll_event(port->user, &ev)) consume_event(ctx, &ev);
     }
+    if (a->state == (uint8_t)GPIB_ACTION_QUIESCED)
+        return false; /* HISTORY_LOST already resolved the action */
     /* Instance stop latch has priority over new execution (MBX-01). */
     if (ctx->stop_request.active &&
         (ctx->stop_request.txn_slot == a->txn_slot ||
@@ -371,6 +383,14 @@ bool gpib_executor_step(struct gpib_context *ctx) {
         a->stop_cause == (uint8_t)GPIB_TERM_NONE) {
         a->stop_cause = ctx->stop_request.cause;
     }
+#if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    /* User IFC preempts the old exchange before the first IFC drive.
+     * RESET owns its own pulse and waits for it to finish. */
+    if (gpib_line_mode(ctx) && ctx->ifc_request &&
+        ctx->line.seq != (uint8_t)GPIB_LSEQ_RESET_IFC &&
+        a->stop_cause == (uint8_t)GPIB_TERM_NONE)
+        a->stop_cause = (uint8_t)GPIB_TERM_IFC;
+#endif
     /* Structural deadline (REQ-025): an expired deadline ends the action
      * even when the owner services it late; success is never fabricated
      * from a missed check (PROGRESS_CONTRACT --6). Numeric norms stay [O]. */
@@ -381,12 +401,32 @@ bool gpib_executor_step(struct gpib_context *ctx) {
             (uint32_t)a->committed);
     }
 
+#if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
+    /* TCT can arrive while a standby controller is already waiting
+     * for another *PCB. Retire that unused buffer without dropping ATN.
+     * CADS still needs its last AH cycle before taking control. */
+    if (gpib_action_busy(ctx) && ctx->line.ctrl.main == GPIB_C_CACS &&
+        (ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_TX ||
+         ctx->txn[a->txn_slot].kind == GPIB_REQ_DEV_RX) &&
+        (a->state == GPIB_ACTION_PUBLISHED || ctx->line.seq == GPIB_LSEQ_DEV_WAIT)) {
+        if (a->stop_cause == GPIB_TERM_NONE)
+            a->stop_cause = GPIB_TERM_PHASE_INTERRUPTED;
+        ctx->line.seq = GPIB_LSEQ_IDLE;
+        action_quiesce(ctx);
+        return false;
+    }
+#endif
+    if (!can_sample && a->stop_cause == GPIB_TERM_NONE)
+        return gpib_action_busy(ctx);
     if (a->state == (uint8_t)GPIB_ACTION_PUBLISHED) {
         if (a->stop_cause != (uint8_t)GPIB_TERM_NONE) {
-            /* Stop won before acceptance: the action never becomes ACTIVE
-             * and still produces exactly one completion (MBX-01). */
-            ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
-            gpib_lineexec_release(ctx);
+            /* Stop won before acceptance. A published buffer never owned the lines.
+             * Keep the background command or poll handshake intact. */
+            if (a->stop_cause != GPIB_TERM_CANCELED &&
+                a->stop_cause != GPIB_TERM_TIMEOUT) {
+                ctx->line.seq = (uint8_t)GPIB_LSEQ_IDLE;
+                gpib_lineexec_release(ctx);
+            }
             action_quiesce(ctx);
             return false;
         }
@@ -403,7 +443,7 @@ bool gpib_executor_step(struct gpib_context *ctx) {
     if (a->stop_cause != (uint8_t)GPIB_TERM_NONE) {
         /* C3 (partial): an aborted byte cycle is UNPROVEN on the wire --
          * the acceptor may have latched the byte when we dropped DAV. */
-        if (ctx->line.sh.in_flight) {
+        if (gpib_lineexec_byte_pending(ctx)) {
             a->last_byte_uncertain = true;
         }
         a->state = (uint8_t)GPIB_ACTION_STOP_REQUESTED;
@@ -466,7 +506,7 @@ void gpib_executor_account(struct gpib_context *ctx) {
     /* ACTION_QUIESCED proven synchronously in this host model: */
     b->state = BLOCK_ACCOUNTABLE;
     b->result.status = GPIB_OK;
-    b->result.reason = cause;
+    b->result.reason = (uint8_t)cause;
     if (cause == GPIB_TERM_COMPLETED) {
         if (a->eoi_terminated) {
             b->result.end_cause = GPIB_END_EOI;
@@ -487,40 +527,26 @@ void gpib_executor_account(struct gpib_context *ctx) {
          * payload (the view stays valid until THIS block's ACK even if
          * the txn slot is reused); mirror it into the txn record for
          * the transaction-level aggregation. */
-        ctx->txn[a->txn_slot].spoll_stb = b->internal_payload;
-        b->result.stb = b->internal_payload;
+        ctx->txn[a->txn_slot].poll_byte = b->internal_payload;
+    } else if (ctx->txn[a->txn_slot].kind == GPIB_REQ_PPOLL) {
+        b->internal_payload = ctx->txn[a->txn_slot].poll_byte;
     }
     b->state = BLOCK_RESULT_READY;
     ctx->txn[a->txn_slot].blocks_terminal++;
     ctx->txn[a->txn_slot].stream_bytes += a->committed;
     if (ctx->txn[a->txn_slot].kind == GPIB_REQ_ALLSPOLL ||
         ctx->txn[a->txn_slot].kind == GPIB_REQ_FINDRQS) {
-        /* Pass-wide byte count: polls whose STB was PROVEN accepted.
-         * A10: the old `poll_index + 1` counted the CURRENT candidate
-         * even when its poll was aborted before the STB arrived -- a
-         * canceled pass used to report one phantom confirmed answer
-         * pointing at an untouched results entry. The current candidate
-         * counts only when its action COMPLETED. */
-        ctx->txn[a->txn_slot].stream_bytes =
-            ctx->txn[a->txn_slot].poll_index;
-        if (cause == GPIB_TERM_COMPLETED) {
-            ctx->txn[a->txn_slot].stream_bytes =
-                ctx->txn[a->txn_slot].poll_index + 1u;
+        struct gpib_txn_record *tr = &ctx->txn[a->txn_slot];
+        size_t n = tr->poll.index;
+        tr->stream_bytes = n;
+        b->result.bytes_confirmed = n;
+        if (tr->kind == GPIB_REQ_FINDRQS) {
+            bool found = cause == GPIB_TERM_COMPLETED && n &&
+                         (tr->poll.results[n-1] & 0x40u);
+            *tr->poll.find_out = found ? n-1 : SIZE_MAX;
+            if (!found && cause == GPIB_TERM_COMPLETED)
+                b->result.status = GPIB_NOT_FOUND;
         }
-        if (ctx->txn[a->txn_slot].stream_bytes >
-            ctx->txn[a->txn_slot].poll_count) {
-            ctx->txn[a->txn_slot].stream_bytes =
-                ctx->txn[a->txn_slot].poll_count;
-        }
-        if (ctx->txn[a->txn_slot].find_out != NULL) {
-            *ctx->txn[a->txn_slot].find_out =
-                ctx->txn[a->txn_slot].find_index;
-        }
-    }
-    if (ctx->txn[a->txn_slot].kind == GPIB_REQ_PPOLL) {
-        b->internal_payload =
-            (uint8_t)ctx->txn[a->txn_slot].ppr_byte; /* AUD-16 view */
-        b->result.stb = ctx->txn[a->txn_slot].ppr_byte;
     }
     gpib_txn_after_block_terminal(ctx, a->txn_slot);
 }
@@ -543,7 +569,7 @@ static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
         }
         if (b->result.reason != GPIB_TERM_COMPLETED &&
             b->result.reason != GPIB_TERM_NOT_STARTED && cause == GPIB_TERM_NONE) {
-            cause = b->result.reason;
+            cause = (gpib_term_reason_t)b->result.reason;
         }
         if (b->result.end_cause == GPIB_END_EOI) {
             end = GPIB_END_EOI;
@@ -559,8 +585,8 @@ static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
          * those is controlled backpressure, not completion (REQ-026/035). */
         if (end == GPIB_END_EOI || end == GPIB_END_CHAR) {
             cause = GPIB_TERM_COMPLETED; /* end stays as matched */
-        } else if (all_known_terminal && t->rx_limit != 0 &&
-                   t->stream_bytes >= t->rx_limit) {
+        } else if (all_known_terminal && t->rx.limit != 0 &&
+                   t->stream_bytes >= t->rx.limit) {
             cause = GPIB_TERM_COMPLETED;
             end = GPIB_END_LENGTH;
         } else {
@@ -574,7 +600,7 @@ static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
             return;
         }
         cause = GPIB_TERM_COMPLETED;
-        end = GPIB_END_LENGTH;
+        if (end != GPIB_END_CHAR) end = GPIB_END_LENGTH;
         for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; i++) {
             struct gpib_block_record *b = &ctx->block[i];
             if (b->state == BLOCK_RESULT_READY && b->txn_slot == slot &&
@@ -596,5 +622,8 @@ static void gpib_txn_after_block_terminal(struct gpib_context *ctx,
     }
     t->state = TXN_FINISHING;
     gpib_ledger_terminalize_txn_blocks(ctx, slot);
-    gpib_ledger_try_publish_txn(ctx, slot, GPIB_OK, cause, end);
+    gpib_status_t status = GPIB_OK;
+    if (t->kind == GPIB_REQ_FINDRQS && cause == GPIB_TERM_COMPLETED &&
+        *t->poll.find_out == SIZE_MAX) status = GPIB_NOT_FOUND;
+    gpib_ledger_try_publish_txn(ctx, slot, status, cause, end);
 }

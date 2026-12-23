@@ -26,7 +26,7 @@ typedef struct mock_instrument {
     gpib_sh_t sh;
     gpib_ah_t ah;
     gpib_addr_engine_t addr;
-    gpib_talker_t talker; /* serial-poll-capable talker (T2-style) */
+    gpib_talker_t talker; /* serial-poll-capable talker (T6-style) */
     gpib_sr_t sr;
     bool dav;
     /* observed command history (decoded) */

@@ -148,8 +148,29 @@ typedef enum gpib_request_kind {
     GPIB_REQ_FINDRQS,    /* controller: poll until RQS, return the device */
     GPIB_REQ_RESET,      /* controller: RESET protocol (IFC+DCL+*RST list) */
     GPIB_REQ_PPOLL,      /* controller: PERFORM PARALLEL POLL (16.15) */
-    GPIB_REQ_FINDLSTN    /* controller: FINDLSTN (17.6, NDAC probing) */
+    GPIB_REQ_FINDLSTN,   /* controller: FINDLSTN (17.6, NDAC probing) */
+    /* IEEE 488.2-1992 16.2. Line-mode operations. */
+    GPIB_REQ_SEND_SETUP,
+    GPIB_REQ_SEND_DATA_BYTES,
+    GPIB_REQ_SEND,
+    GPIB_REQ_RECEIVE_SETUP,
+    GPIB_REQ_RECEIVE_RESPONSE,
+    GPIB_REQ_RECEIVE,
+    GPIB_REQ_DEVICE_CLEAR,
+    GPIB_REQ_ENABLE_LOCAL,
+    GPIB_REQ_ENABLE_REMOTE,
+    GPIB_REQ_SET_RWLS,
+    GPIB_REQ_SEND_LLO,
+    GPIB_REQ_TRIGGER,
+    GPIB_REQ_FINDLSTN_EXT, /* 17.6: one uint32_t mask per primary */
+    GPIB_REQ_TAKE_CONTROL_SYNC /* 488.1 2.12.5: tcs, no command byte */
 } gpib_request_kind_t;
+
+typedef enum gpib_send_term {
+    GPIB_SEND_NL_END = 0, /* append one LF with EOI (default) */
+    GPIB_SEND_END,        /* assert EOI with the last supplied byte */
+    GPIB_SEND_NULL        /* no extra byte and no EOI */
+} gpib_send_term_t;
 
 /* Semantic address (REQ-078/079 [D], ADDRESS_API_CONTRACT v0.2).
  * A secondary value of 0 is a VALID secondary; absence is expressed ONLY by

@@ -110,11 +110,7 @@ static void b_drive(void *user, const gpib_line_drive_t *req) {
 
 static void b_drive_data(void *user, const uint8_t *dio) {
     bus_port_t *p = (bus_port_t *)user;
-    if (dio != NULL) {
-        vbus_drive_dio(&p->shared->bus, p->id, *dio);
-    } else {
-        vbus_release_dio(&p->shared->bus, p->id);
-    }
+    vbus_port_data(&p->shared->bus, p->id, dio);
 }
 
 void shared_bus_init(shared_bus_t *b) {

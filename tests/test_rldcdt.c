@@ -13,7 +13,7 @@ static gpib_ifcmd_t cmd_of(gpib_ifcmd_class_t cls, uint8_t arg) {
     return c;
 }
 
-/* RL-01..RL-09 (RL-10 is the LE form: deferred with TE/LE, [P-EXT]). */
+/* RL-01..RL-09 (RL-10 is covered by dv_remote_le in test_devmode.c). */
 static void rl_vectors(void) {
     gpib_rl_t rl;
     gpib_rl_in_t in;

@@ -11,7 +11,14 @@
  * unsupported target is rejected atomically, before any listener is addressed
  * (ADDR-05); single-address operations reject before side effects (ADDR-04). */
 static gpib_status_t validate_request_addresses(const gpib_request_t *req) {
-    if (req->kind == GPIB_REQ_WRITE_MANY) {
+    bool optional = req->kind == GPIB_REQ_DEVICE_CLEAR ||
+                    req->kind == GPIB_REQ_ENABLE_LOCAL ||
+                    req->kind == GPIB_REQ_ENABLE_REMOTE ||
+                    req->kind == GPIB_REQ_TRIGGER;
+    if (optional && req->listener_count == 0) return GPIB_OK;
+    if (optional || req->kind == GPIB_REQ_WRITE_MANY ||
+        req->kind == GPIB_REQ_SEND_SETUP || req->kind == GPIB_REQ_SEND ||
+        req->kind == GPIB_REQ_SET_RWLS) {
         if (req->listeners == NULL || req->listener_count == 0) {
             return GPIB_INVALID_ARGUMENT;
         }
@@ -138,6 +145,12 @@ gpib_status_t gpib_send_commands(gpib_context_t *ctx, const uint8_t *cmds,
 #endif
 }
 
+gpib_status_t gpib_take_control_sync(gpib_context_t *ctx,
+    gpib_handle_t *txn_out, gpib_handle_t *block_out) {
+    gpib_request_t req = { .kind = GPIB_REQ_TAKE_CONTROL_SYNC };
+    return gpib_submit(ctx, &req, txn_out, block_out);
+}
+
 gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     gpib_handle_t *txn_out, gpib_handle_t *first_block_out) {
     if (ctx == NULL || req == NULL || txn_out == NULL ||
@@ -151,6 +164,7 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) {
         return GPIB_INVALID_HANDLE;
     }
+    if (ctx->line.protocol_busy) return GPIB_BUSY_RESOURCES;
     if (ctx->lifecycle != GPIB_LC_RUNNING) {
         return GPIB_INVALID_STATE; /* default-deny for STOPPING/DRAINING */
     }
@@ -179,21 +193,63 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
         return GPIB_UNSUPPORTED;
     }
 #else
-    /* Controller build: device-role exchanges are not addressable ops. */
+    /* 17.5: a potential controller may exchange *ESR? and *PCB as
+     * an addressed device while it does not hold control. */
     if (req->kind == GPIB_REQ_DEV_TX || req->kind == GPIB_REQ_DEV_RX) {
-        return GPIB_UNSUPPORTED;
+        if (!gpib_line_mode(ctx) || ctx->line.ctrl.main != GPIB_C_CIDS ||
+            (ctx->system_controller && !ctx->line.cic_once))
+            return GPIB_UNSUPPORTED;
     }
 #endif
+    if (req->kind == GPIB_REQ_RESET && !ctx->system_controller) {
+        return GPIB_UNSUPPORTED; /* also enforce C1-C3 for raw submit */
+    }
     /* Payload contract per kind. The switch is deliberately DEFAULT-FREE
      * and exhaustive over the enum: -Werror=-Wswitch forces a new kind to
      * be reviewed both HERE and in the staging switch below, instead of
      * silently falling into a reject branch (the PPOLL/FINDLSTN
      * INVALID_ARGUMENT regression class). Out-of-enum garbage values are
      * caught by the bounds gate. */
-    if ((unsigned)req->kind > (unsigned)GPIB_REQ_FINDLSTN) {
+    if ((unsigned)req->kind > (unsigned)GPIB_REQ_TAKE_CONTROL_SYNC) {
         return GPIB_INVALID_ARGUMENT;
     }
+    if (req->kind >= GPIB_REQ_SEND_SETUP && !gpib_line_mode(ctx))
+        return GPIB_UNSUPPORTED;
+    if ((req->kind == GPIB_REQ_READ || req->kind == GPIB_REQ_DEV_RX ||
+         req->kind == GPIB_REQ_RECEIVE || req->kind == GPIB_REQ_RECEIVE_RESPONSE) &&
+        (unsigned)req->stop_cond > GPIB_STOP_DAB)
+        return GPIB_INVALID_ARGUMENT;
+    if ((req->kind == GPIB_REQ_ENABLE_LOCAL ||
+         req->kind == GPIB_REQ_ENABLE_REMOTE ||
+         req->kind == GPIB_REQ_SET_RWLS || req->kind == GPIB_REQ_SEND_LLO) &&
+        !ctx->system_controller)
+        return GPIB_UNSUPPORTED;
     switch (req->kind) {
+    case GPIB_REQ_SEND:
+    case GPIB_REQ_SEND_DATA_BYTES:
+        if ((unsigned)req->send_term > GPIB_SEND_NULL ||
+            (req->tx_len && !req->tx_data) || req->tx_len == SIZE_MAX ||
+            (!req->tx_len && (req->kind == GPIB_REQ_SEND ||
+                              req->send_term == GPIB_SEND_END)) ||
+            (req->kind == GPIB_REQ_SEND_DATA_BYTES && req->listener_count))
+            return GPIB_INVALID_ARGUMENT;
+        break;
+    case GPIB_REQ_SEND_SETUP:
+    case GPIB_REQ_RECEIVE_SETUP:
+    case GPIB_REQ_DEVICE_CLEAR:
+    case GPIB_REQ_ENABLE_LOCAL:
+    case GPIB_REQ_ENABLE_REMOTE:
+    case GPIB_REQ_SET_RWLS:
+    case GPIB_REQ_TRIGGER:
+        break;
+    case GPIB_REQ_SEND_LLO:
+        if (req->listener_count) return GPIB_INVALID_ARGUMENT;
+        break;
+    case GPIB_REQ_RECEIVE:
+    case GPIB_REQ_RECEIVE_RESPONSE:
+        if (!req->rx_data || !req->rx_cap || req->rx_min_bytes)
+            return GPIB_INVALID_ARGUMENT;
+        break;
     case GPIB_REQ_WRITE:
     case GPIB_REQ_WRITE_MANY:
     case GPIB_REQ_DEV_TX:
@@ -211,6 +267,12 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
         /* rx_min_bytes is a STREAM-level target and may exceed the first
          * block: further blocks arrive via submit_block and the gap is a
          * controlled backpressure pause (REQ-026/REQ-035). */
+        break;
+    case GPIB_REQ_TAKE_CONTROL_SYNC:
+        if (ctx->line.rx_session_open || ctx->line.tcs)
+            return GPIB_BUSY_RESOURCES;
+        if (!gpib_lineexec_can_sync(ctx))
+            return GPIB_INVALID_STATE;
         break;
     case GPIB_REQ_SPOLL:
     case GPIB_REQ_TCT:
@@ -237,43 +299,35 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     case GPIB_REQ_FINDRQS:
     case GPIB_REQ_RESET:
     case GPIB_REQ_FINDLSTN:
-        /* F08/F12: the tx list is a primary-address list; 31 is the
-         * reserved UNL/UNT encoding, larger values alias (5-bit field).
-         * Results sinks are written by the core at completion; FINDRQS
-         * also resolves *find_out at accounting time. */
-        if (req->tx_data == NULL || req->tx_len == 0) {
-            return GPIB_INVALID_ARGUMENT;
+    case GPIB_REQ_FINDLSTN_EXT: {
+        bool scan = req->kind == GPIB_REQ_FINDLSTN ||
+                    req->kind == GPIB_REQ_FINDLSTN_EXT;
+        size_t count = req->tx_len;
+        if (req->listeners || req->listener_count) {
+            if (scan || req->tx_data || count || !req->listeners ||
+                !req->listener_count) return GPIB_INVALID_ARGUMENT;
+            count = req->listener_count;
+            for (size_t i = 0; i < count; ++i)
+                if (!gpib_address_supported(&req->listeners[i]))
+                    return GPIB_UNSUPPORTED_ADDRESSING;
+        } else {
+            const uint8_t *list = req->tx_data;
+            if (!list || !count) return GPIB_INVALID_ARGUMENT;
+            for (size_t i = 0; i < count; ++i)
+                if (list[i] > 30u) return GPIB_INVALID_ARGUMENT;
         }
-        {
-            const uint8_t *list = (const uint8_t *)req->tx_data;
-            for (size_t i = 0; i < req->tx_len; i++) {
-                if (list[i] > 30u) {
-                    return GPIB_INVALID_ARGUMENT;
-                }
-            }
-        }
-        if ((req->kind == GPIB_REQ_ALLSPOLL ||
-             req->kind == GPIB_REQ_FINDRQS ||
-             req->kind == GPIB_REQ_FINDLSTN) && req->rx_data == NULL) {
-            return GPIB_INVALID_ARGUMENT;
-        }
-        /* AUD-02: the results sink must hold EVERY entry the core will
-         * write -- the ASan probe overflowed a 1-byte bool array with a
-         * 2-address FINDLSTN. rx_cap is BYTES: FINDLSTN writes one bool
-         * per address, ALLSPOLL/FINDRQS one STB byte per address. */
-        if (req->kind == GPIB_REQ_ALLSPOLL || req->kind == GPIB_REQ_FINDRQS) {
-            if (req->rx_cap < req->tx_len) {
+        if (req->kind != GPIB_REQ_RESET) {
+            size_t width = req->kind == GPIB_REQ_FINDLSTN_EXT ? sizeof(uint32_t)
+                         : scan ? sizeof(bool) : sizeof(uint8_t);
+            if (!req->rx_data || req->rx_cap / width < count ||
+                (req->kind == GPIB_REQ_FINDLSTN_EXT &&
+                 (uintptr_t)req->rx_data % _Alignof(uint32_t)) ||
+                (req->kind == GPIB_REQ_FINDRQS && !req->find_out))
                 return GPIB_INVALID_ARGUMENT;
-            }
-        } else if (req->kind == GPIB_REQ_FINDLSTN) {
-            if (req->rx_cap < req->tx_len * sizeof(bool)) {
-                return GPIB_INVALID_ARGUMENT;
-            }
         }
-        if (req->kind == GPIB_REQ_FINDRQS && req->find_out == NULL) {
-            return GPIB_INVALID_ARGUMENT;
-        }
+        if (!gpib_line_mode(ctx)) return GPIB_UNSUPPORTED;
         break;
+    }
     }
     gpib_status_t st = validate_request_addresses(req);
     if (st != GPIB_OK) {
@@ -291,109 +345,122 @@ gpib_status_t gpib_submit(gpib_context_t *ctx, const gpib_request_t *req,
     tr->state = TXN_OPEN;
     tr->address = (req->kind == GPIB_REQ_WRITE_MANY) ? req->listeners[0]
                                                      : req->address;
-    tr->listeners_first = (req->kind == GPIB_REQ_WRITE_MANY) ? req->listeners
-                                                             : NULL;
-    tr->listener_count = (req->kind == GPIB_REQ_WRITE_MANY)
-                             ? req->listener_count
-                             : 0;
     tr->kind = req->kind;
     tr->block_count = 1;
     tr->blocks_terminal = 0;
-    tr->rx_limit = req->rx_min_bytes;
     tr->stream_bytes = 0; /* slot reuse must not leak the previous stream */
     tr->deadline_us = req->deadline_us;
-    tr->cmd_len = req->cmd_len;
-    /* Copy the ATN bytes into the fixed storage: the caller's buffer
-     * may be stack-scoped (gpib_ppoll_configure uses a local array). */
-    for (size_t ci = 0; ci < req->cmd_len && ci < GPIB_CFG_MAX_CMDS;
-         ci++) {
-        tr->cmd_stored[ci] = (uint8_t)(req->cmd_list[ci] & 0x7Fu);
-    }
-    tr->stop_cond = (uint8_t)req->stop_cond;
-    tr->stop_dab = req->stop_dab;
-    memset(&tr->result, 0, sizeof(tr->result));
     br->state = BLOCK_CORE_QUEUED;
     br->txn_slot = (uint16_t)t;
     br->txn_generation = tr->generation;
-    br->txn_seq = tr->next_block_seq++; /* R17-01: FIFO order */
+    br->internal_payload = 0;
+    br->queued.txn_seq = tr->next_block_seq++; /* R17-01: FIFO order */
     /* First-block staging per kind; default-free for the same reason as
      * the validation switch above (new kinds must be staged explicitly). */
     switch (req->kind) {
     case GPIB_REQ_READ:
+    case GPIB_REQ_RECEIVE:
+    case GPIB_REQ_RECEIVE_RESPONSE:
     case GPIB_REQ_DEV_RX:
+        tr->rx.limit = req->rx_min_bytes;
+        tr->rx.stop_cond = (uint8_t)req->stop_cond;
+        tr->rx.stop_dab = req->stop_dab;
         br->data = (const uint8_t *)req->rx_data;
-        br->len = req->rx_cap;
+        br->queued.len = req->rx_cap;
         br->is_rx = true;
         break;
+    case GPIB_REQ_TAKE_CONTROL_SYNC:
+        br->data = &br->internal_payload;
+        br->queued.len = 0;
+        br->is_rx = false;
+        break;
+    case GPIB_REQ_SEND_SETUP:
+    case GPIB_REQ_RECEIVE_SETUP:
+    case GPIB_REQ_DEVICE_CLEAR:
+    case GPIB_REQ_ENABLE_LOCAL:
+    case GPIB_REQ_ENABLE_REMOTE:
+    case GPIB_REQ_SET_RWLS:
+    case GPIB_REQ_SEND_LLO:
+    case GPIB_REQ_TRIGGER:
+    case GPIB_REQ_SEND:
+    case GPIB_REQ_SEND_DATA_BYTES:
+        tr->multi.listeners = req->listeners;
+        tr->multi.count = req->listener_count;
+        if (req->kind == GPIB_REQ_SEND || req->kind == GPIB_REQ_SEND_DATA_BYTES) {
+            tr->multi.term = (uint8_t)req->send_term;
+            br->data = (const uint8_t *)req->tx_data;
+            br->queued.len = req->tx_len;
+        } else {
+            br->data = &br->internal_payload;
+            br->queued.len = 0;
+        }
+        br->is_rx = false;
+        break;
     case GPIB_REQ_SPOLL:
+    case GPIB_REQ_PPOLL:
+        tr->poll_byte = 0;
         br->data = &br->internal_payload; /* AUD-16: block-owned */
-        br->len = 1;
+        br->queued.len = 1;
         br->is_rx = true;
         break;
     case GPIB_REQ_TCT:
     case GPIB_REQ_CMDS:
+        if (req->kind == GPIB_REQ_CMDS) {
+            /* The CMDS validation above checked the pointer and length. */
+            tr->cmd.len = req->cmd_len;
+            for (size_t i = 0; i < req->cmd_len; i++) {
+                tr->cmd.bytes[i] = (uint8_t)(req->cmd_list[i] & 0x7Fu);
+            }
+        }
         br->data = &br->internal_payload; /* dummy; no data phase runs */
-        br->len = 1;
+        br->queued.len = 1;
         br->is_rx = false;
         break;
     case GPIB_REQ_ALLSPOLL:
     case GPIB_REQ_FINDRQS:
         br->data = &br->internal_payload; /* dummy; the sequencer redirects
                                       per address into the results buffer */
-        br->len = 1;
+        br->queued.len = 1;
         br->is_rx = false;
-        tr->poll_addrs = (const uint8_t *)req->tx_data;
-        tr->poll_count = req->tx_len;
-        tr->poll_index = 0;
-        tr->poll_results = (uint8_t *)req->rx_data;
-        tr->find_index = (size_t)-1;
-        tr->find_out = req->find_out;
+        tr->poll.addrs = (const uint8_t *)req->tx_data;
+        tr->poll.extended = req->listeners;
+        tr->poll.count = req->listeners ? req->listener_count : req->tx_len;
+        tr->poll.index = 0;
+        tr->poll.results = (uint8_t *)req->rx_data;
+        tr->poll.find_out = req->kind == GPIB_REQ_FINDRQS ? req->find_out : NULL;
         break;
     case GPIB_REQ_RESET:
         br->data = &br->internal_payload; /* dummy; the sequencer drives *RST */
-        br->len = 1;
+        br->queued.len = 1;
         br->is_rx = false;
-        tr->poll_addrs = (const uint8_t *)req->tx_data;
-        tr->poll_count = req->tx_len;
-        tr->poll_index = 0;
-        /* A09: the bus-initialization side effects (REN + IFC, 488.2
-         * 17.1 levels 1-2) belong to the ACCEPTED REQUEST, not to the
-         * wrapper -- a raw gpib_submit(RESET) used to run DCL+*RST with
-         * REN/IFC never asserted, reporting COMPLETED for a bus that
-         * was never initialized. Arming here (post-reservation) keeps
-         * rejected submits side-effect-free. */
-        ctx->ren_request = true;
-        ctx->ifc_request = true;
-        tr->rst_msg[0] = '*';
-        tr->rst_msg[1] = 'R';
-        tr->rst_msg[2] = 'S';
-        tr->rst_msg[3] = 'T';
-        tr->rst_msg[4] = '\n';
-        tr->rst_msg[5] = 0;
-        break;
-    case GPIB_REQ_PPOLL:
-        br->data = &br->internal_payload; /* AUD-16: block-owned PPR */
-        br->len = 1;
-        br->is_rx = true;
+        tr->reset.addrs = (const uint8_t *)req->tx_data;
+        tr->reset.extended = req->listeners;
+        tr->reset.count = req->listeners ? req->listener_count : req->tx_len;
+        tr->reset.index = 0;
         break;
     case GPIB_REQ_FINDLSTN:
+    case GPIB_REQ_FINDLSTN_EXT:
         br->data = &br->internal_payload; /* dummy; sequencer writes probe results */
-        br->len = 1;
+        br->queued.len = 1;
         br->is_rx = false;
-        tr->probe_addrs = (const uint8_t *)req->tx_data;
-        tr->probe_results = (bool *)req->rx_data;
-        tr->probe_count = req->tx_len;
-        tr->probe_index = 0;
+        tr->probe.addrs = (const uint8_t *)req->tx_data;
+        tr->probe.results = req->rx_data;
+        tr->probe.mode = tr->probe.sad = 0;
+        tr->probe.count = req->tx_len;
+        tr->probe.index = 0;
         break;
     case GPIB_REQ_WRITE:
     case GPIB_REQ_WRITE_MANY:
     case GPIB_REQ_DEV_TX:
+            if (req->kind == GPIB_REQ_WRITE_MANY) {
+            tr->multi.listeners = req->listeners;
+            tr->multi.count = req->listener_count;
+        }
         br->data = (const uint8_t *)req->tx_data;
-        br->len = req->tx_len;
+        br->queued.len = req->tx_len;
         br->is_rx = false;
         break;
     }
-    memset(&br->result, 0, sizeof(br->result));
     *txn_out = gpib_make_handle(ctx, (uint8_t)GPIB_HANDLE_TXN, (uint16_t)t,
         tr->generation);
     *first_block_out = gpib_make_handle(ctx, (uint8_t)GPIB_HANDLE_BLOCK,
@@ -485,11 +552,7 @@ gpib_status_t gpib_system_reset(gpib_context_t *ctx, const uint8_t *addrs,
     if (addrs == NULL || n == 0) {
         return GPIB_INVALID_ARGUMENT;
     }
-    /* Levels 1-2 run synchronously through the line engine: REN, IFC
-     * pulse, DCL. Level 3 (*RST to each address) is queued as the
-     * action's data phase. Since A09 the side effects are armed by the
-     * submit path itself (post-reservation): the wrapper only builds
-     * the request. */
+    /* The sequencer performs all three levels asynchronously. */
     memset(&r, 0, sizeof(r));
     r.kind = GPIB_REQ_RESET;
     r.tx_data = addrs; /* address list staged through the request */
@@ -527,7 +590,8 @@ gpib_status_t gpib_ppoll_configure(gpib_context_t *ctx, uint8_t addr,
     uint8_t sense, uint8_t dio_line, gpib_handle_t *txn_out,
     gpib_handle_t *block_out) {
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
-    uint8_t cmds[5];
+    uint8_t cmds[6];
+    size_t n = 0;
     if (ctx == NULL || txn_out == NULL || block_out == NULL) {
         return GPIB_INVALID_ARGUMENT;
     }
@@ -541,12 +605,15 @@ gpib_status_t gpib_ppoll_configure(gpib_context_t *ctx, uint8_t addr,
     if (addr > 30u) {
         return GPIB_INVALID_ARGUMENT;
     }
-    cmds[0] = gpib_mk_mta(ctx->own_address.primary); /* MTA(ctrl) */
-    cmds[1] = GPIB_UNL_BYTE;                                 /* UNL */
-    cmds[2] = gpib_mk_mla(addr);                             /* MLA(dev) */
-    cmds[3] = GPIB_PPC_BYTE;                                 /* PPC */
-    cmds[4] = gpib_mk_ppe(sense, dio_line);                  /* PPE */
-    return gpib_send_commands(ctx, cmds, 5, txn_out, block_out);
+    cmds[n++] = gpib_mk_mta(ctx->own_address.primary);
+    if (ctx->own_address.secondary_present) {
+        cmds[n++] = gpib_mk_sad(ctx->own_address.secondary);
+    }
+    cmds[n++] = GPIB_UNL_BYTE;
+    cmds[n++] = gpib_mk_mla(addr);
+    cmds[n++] = GPIB_PPC_BYTE;
+    cmds[n++] = gpib_mk_ppe(sense, dio_line);
+    return gpib_send_commands(ctx, cmds, n, txn_out, block_out);
 #else
     (void)ctx;
     (void)addr;
@@ -609,10 +676,8 @@ gpib_status_t gpib_request_control(gpib_context_t *ctx) {
     if (ctx->lifecycle != GPIB_LC_RUNNING) {
         return GPIB_INVALID_STATE;
     }
-    /* REQUESTCTL (17.5) requesting side: assert SRQ. The CIC will
-     * serial-poll us, find RQS, and pass control via TCT. */
-    ctx->device_rsv = true;
-    return GPIB_OK;
+    /* Legacy rsv latch only. Use gpib_request_rqc for ESR.RQC. */
+    return gpib_device_service_request(ctx, true);
 #else
     (void)ctx;
     return GPIB_UNSUPPORTED;
@@ -628,7 +693,7 @@ gpib_status_t gpib_requestctl_pass(gpib_context_t *ctx, const uint8_t *addrs,
     size_t n, size_t *found, gpib_handle_t *txn_out,
     gpib_handle_t *block_out) {
 #if GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER
-    /* CIC side of REQUESTCTL: FINDRQS then TCT to the requester.
+    /* Legacy CIC helper: FINDRQS only. Never infer RQC from RQS.
      * R6-04: the results buffer is INSTANCE memory, never a local --
      * even a port that wedges past our bounded drain writes into a
      * valid object, not a dead stack frame. */
@@ -653,7 +718,7 @@ gpib_status_t gpib_requestctl_pass(gpib_context_t *ctx, const uint8_t *addrs,
     while (gpib_result_peek(ctx, fq_t, &fq_res) != GPIB_OK && guard++ < 40000) {
         gpib_process(ctx);
     }
-    if (guard >= 40000) {
+    if (guard >= 40000 && gpib_result_peek(ctx, fq_t, &fq_res) != GPIB_OK) {
         /* F06: the FINDRQS poll_results buffer is INSTANCE memory
          * (ctx->requestctl_results, R6-04) -- an unowned RUNNING action
          * would keep writing into it after the return. Cancel the
@@ -682,6 +747,7 @@ gpib_status_t gpib_requestctl_pass(gpib_context_t *ctx, const uint8_t *addrs,
      * consumed here; the caller's follow-up needs the slots. */
     gpib_result_ack(ctx, fq_b);
     gpib_result_ack(ctx, fq_t);
+    if (fq_res.reason != GPIB_TERM_COMPLETED) return GPIB_PORT_ERROR;
     if (*found == (size_t)-1) {
         return GPIB_NOT_FOUND; /* nobody requesting service at all */
     }
@@ -690,10 +756,10 @@ gpib_status_t gpib_requestctl_pass(gpib_context_t *ctx, const uint8_t *addrs,
      * The full REQUESTCTL protocol distinguishes RQC (ESR bit + the
      * request-control path with a return address via the PCB
      * convention) from ordinary service requests; that requires
-     * device-side semantics this core does not own. The composite
+     * device-side semantics beyond this legacy helper. The composite
      * therefore STOPS at the poll: `*found` names the first requester
      * and its STB is in the results buffer -- the APPLICATION decides
-     * (and, if it really is RQC, issues gpib_pass_control itself).
+     * (GPIB_REQUESTCTL reads ESR and runs PASSCTL if RQC is set).
      * Blindly TCT-ing the first RQS source used to strip CIC from
      * this controller on any instrument's data-ready. */
     return GPIB_OK;
@@ -730,6 +796,12 @@ gpib_status_t gpib_submit_block(gpib_context_t *ctx, gpib_handle_t txn,
     if (s < 0) {
         return GPIB_INVALID_HANDLE;
     }
+    if (ctx->txn[s].kind >= GPIB_REQ_SEND_SETUP ||
+        ctx->txn[s].kind == GPIB_REQ_FINDLSTN ||
+        ctx->txn[s].kind == GPIB_REQ_RESET ||
+        ctx->txn[s].kind == GPIB_REQ_ALLSPOLL ||
+        ctx->txn[s].kind == GPIB_REQ_FINDRQS)
+        return GPIB_INVALID_STATE; /* one block per sequence / protocol */
     if (ctx->txn[s].state != TXN_OPEN) {
         return GPIB_INVALID_STATE; /* transaction no longer accepts blocks */
     }
@@ -742,12 +814,12 @@ gpib_status_t gpib_submit_block(gpib_context_t *ctx, gpib_handle_t txn,
     br->state = BLOCK_CORE_QUEUED;
     br->txn_slot = (uint16_t)s;
     br->txn_generation = tr->generation;
-    br->txn_seq = tr->next_block_seq++; /* R17-01: FIFO order */
+    br->internal_payload = 0;
+    br->queued.txn_seq = tr->next_block_seq++; /* R17-01: FIFO order */
     br->data = (const uint8_t *)data;
-    br->len = len;
+    br->queued.len = len;
     br->is_rx = (tr->kind == GPIB_REQ_READ ||
                  tr->kind == GPIB_REQ_DEV_RX); /* consistent with first block */
-    memset(&br->result, 0, sizeof(br->result));
     tr->block_count++;
     *block_out = gpib_make_handle(ctx, (uint8_t)GPIB_HANDLE_BLOCK,
         (uint16_t)b, br->generation);

@@ -321,6 +321,8 @@ static void oracle_o4_ppoll(void) {
     res = o_wait(&ctx, t);
     CHECK(res.reason == GPIB_TERM_COMPLETED);
     CHECK(res.stb == (1u << 4));
+    REQUIRE(gpib_result_peek(&ctx, b, &res) == GPIB_OK);
+    CHECK(res.stb == (1u << 4)); /* block-owned PPOLL result */
     /* L-01 regression: scope the check to THIS poll's journal window --
      * the whole test continues with Poll 2/unconfigure whose ATN
      * sequences legitimately release the line. */
@@ -439,7 +441,7 @@ static void oracle_o6_stalled_talker(void) {
 }
 
 /* O7: the System Controller's SEND IFC resets the partner on the wire:
- * addressing, serial-poll arm and the parallel-poll configuration. */
+ * addressing and serial-poll arm reset. Both PP groups survive IFC. */
 static void oracle_o7_ifc_reset(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     vbus_t bus;
@@ -478,7 +480,7 @@ static void oracle_o7_ifc_reset(void) {
         }
         REQUIRE(guard < 20000);
     }
-    CHECK(!peer.pp_configured);
+    CHECK(peer.pp_configured && peer.pp_window);
     CHECK(!peer.listen);
     CHECK(!peer.talk);
     CHECK(!peer.spe);
@@ -1256,9 +1258,8 @@ static void oracle_o17_session_hijack(void) {
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
 }
 
-/* O18 (final audit M05/M7 leftovers): a TCT arriving while OUR talker
- * is NOT addressed must never hand this core the bus (F16 gate), and a
- * properly addressed TCT must (positive control). */
+/* O18: an ordinary command and a pass to self both retain ATN.
+ * Reception of a stray TCT belongs on a non-CIC (test_controller.c). */
 static void oracle_o18_tct_addressing_gate(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     vbus_t bus;
@@ -1266,7 +1267,7 @@ static void oracle_o18_tct_addressing_gate(void) {
     gpib_handle_t t = { 0, 0, 0, 0, 0 };
     gpib_handle_t b = { 0, 0, 0, 0, 0 };
     gpib_result_t res;
-    uint8_t bare[1] = { 0x09u };              /* TCT alone */
+    uint8_t ordinary[1] = { 0x14u };          /* DCL */
     uint8_t addressed[2] = { 0x45u, 0x09u };  /* MTA(5) then TCT */
     vbus_init(&bus);
     vbus_attach_as(&bus, 0);
@@ -1280,9 +1281,7 @@ static void oracle_o18_tct_addressing_gate(void) {
         CHECK(gpib_init(&ctx, &ip) == GPIB_OK);
         CHECK(gpib_start(&ctx) == GPIB_OK);
     }
-    /* Bare TCT (no MTA(own) before it): the takeover pulse must NOT
-     * fire -- a stray 0x09 must not hand us the bus. */
-    CHECK(gpib_send_commands(&ctx, bare, 1, &t, &b) == GPIB_OK);
+    CHECK(gpib_send_commands(&ctx, ordinary, 1, &t, &b) == GPIB_OK);
     res = o_wait(&ctx, t);
     CHECK(res.reason == GPIB_TERM_COMPLETED);
     /* N11-03: the WIRE carries ATN after the sequence -- 16.2.1/16.2.9:
@@ -1297,19 +1296,14 @@ static void oracle_o18_tct_addressing_gate(void) {
     CHECK(!ctx.line.ctrl_tct_pulse);
     CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
     CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
-    /* Positive control: MTA(own) + TCT -> the pulse fires exactly once
-     * per takeover. */
+    /* The optional !TADS guard keeps the controller in CACS. */
     CHECK(gpib_send_commands(&ctx, addressed, 2, &t, &b) == GPIB_OK);
     res = o_wait(&ctx, t);
     CHECK(res.reason == GPIB_TERM_COMPLETED);
-    /* The pulse fires in feed_self_addressing and is immediately
-     * consumed by the C FSM (we are the SC -- already CIC), so the
-     * transient flag is not observable here. The ADDRESSING is: our
-     * talker must sit in TADS/TACS after MTA(own); the takeover pulse
-     * path itself is proven externally by the dual-core TC-01. */
+    CHECK(ctx.line.ctrl.main == GPIB_C_CACS && vbus_level(&bus, VBL_ATN));
     CHECK(ctx.line.tk.state == GPIB_T_TADS ||
           ctx.line.tk.state == GPIB_T_TACS);
-    CHECK(peer.n_cmds == 3); /* 0x09, then MTA(5), TCT */
+    CHECK(peer.n_cmds == 3); /* DCL, then MTA(5), TCT */
     CHECK(peer.cmds[1].raw == 0x45u);
     CHECK(peer.cmds[2].raw == 0x09u);
     CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
@@ -1407,7 +1401,8 @@ static void oracle_o19_stream_ownership(void) {
     CHECK(res.reason == GPIB_TERM_COMPLETED);
     CHECK(res.end_cause == GPIB_END_EOI);
     CHECK(res.bytes_confirmed == sizeof(s_reply));
-    CHECK(peer.n_cmds == 3); /* ONE RECEIVE per response, proven */
+    REQUIRE(peer.tx_pos == sizeof(s_reply));
+    CHECK(peer.cmds_at_last_dab == 3); /* next WRITE can start in the same process() */
     CHECK(gpib_result_ack(&ctx, t1b) == GPIB_OK);
     CHECK(gpib_result_ack(&ctx, b1) == GPIB_OK);
     CHECK(gpib_result_ack(&ctx, t1) == GPIB_OK);
@@ -1631,7 +1626,8 @@ static void oracle_o22_boundaries(void) {
         CHECK(res.reason == GPIB_TERM_COMPLETED);
         CHECK(res.end_cause == GPIB_END_EOI);
         CHECK(res.bytes_confirmed == sizeof(s_reply));
-        CHECK(peer.n_cmds == 3); /* still ONE RECEIVE SETUP */
+        REQUIRE(peer.tx_pos == sizeof(s_reply));
+        CHECK(peer.cmds_at_last_dab == 3); /* next WRITE can start in the same process() */
         /* zero-length TX block: rejected, no phantom record */
         CHECK(gpib_submit_block(&ctx, tw, wbuf, 0, &b0) ==
               GPIB_INVALID_ARGUMENT);

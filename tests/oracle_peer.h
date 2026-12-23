@@ -27,7 +27,7 @@
  * random gaps, drains and settles); wedged scenarios (O14) still opt
  * out via trace_enabled. */
 #define ORACLE_TRACE_MAX 16384u
-#define ORACLE_CMD_LOG_MAX 64u
+#define ORACLE_CMD_LOG_MAX 128u
 #define ORACLE_RX_MAX 256u
 /* Per-drive journal: ~2 drives per round across a full chaos seed. */
 #define ORACLE_DRIVE_JOURNAL_MAX 32768u
@@ -101,7 +101,9 @@ typedef struct oracle_peer {
 
     /* acceptor (hand-written 488.1 handshake) */
     bool dav_prev;
-    bool byte_taken; /* captured the current DAV byte, NDAC released */
+    bool byte_taken; /* captured once, even when DAV stays asserted */
+    bool cmd_pending; /* command accept delay (T3) */
+    uint64_t cmd_start_us;
     uint8_t rx[ORACLE_RX_MAX];
     size_t rx_len;
 
@@ -113,9 +115,11 @@ typedef struct oracle_peer {
     const uint8_t *tx;
     size_t tx_len;
     size_t tx_pos;
+    size_t cmds_at_last_dab; /* excludes work dispatched after the last RX byte */
     bool tx_armed;
     bool tx_eoi_last;
     bool tx_stall; /* fault injection: never asserts DAV (O6) */
+    bool stretch_dav; /* keep DAV, DIO and EOI stable after DAC */
     bool freeze_clock; /* fault injection (O14): snap time stops */
     bool read_fail; /* fault injection (Rev10 §7): read_lines fails */
     bool quiesce_fail; /* fault injection (rev11 N11-06): the port never
@@ -124,8 +128,9 @@ typedef struct oracle_peer {
                      * NDAC for the next byte -- the core's SH waits mid
                      * cycle, so a cancel strikes a provable in-flight
                      * byte (deterministic C3 scenario) */
-    int tx_phase; /* 0=wait_rfd 1=dav_hold 2=wait_ndac_clear */
-    bool stb_mode; /* serial-poll answer overrides tx */
+    int tx_phase; /* 0=ready 1=settle 2=valid 3=wait for NDAC */
+    uint64_t settle_start_us;
+    bool rqs; /* positive poll response retained in APRS */
     bool stb_sent;
 
     /* service request */

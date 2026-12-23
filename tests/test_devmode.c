@@ -17,6 +17,7 @@
 #ifdef DEVLINE_DEVICE_BUILD
 
 #include "gpib/gpib_4882.h"
+#include "../src/gpib_internal.h"
 
 static uint8_t s_pat[32];
 static uint8_t s_sink[32];
@@ -144,6 +145,7 @@ static void dv_04_module_e(void) {
     int guard = 0;
     start_dev(&ctx, &port);
     gpib_4882_init(&mod, "KILO,GPIB-CORE,0,1.0");
+    gpib_4882_set_pending(&mod, true);
     /* Write the program message into the device sink. */
     CHECK(gpib_device_sink(&ctx, s_sink, sizeof(s_sink), &t, &b) == GPIB_OK);
     mock_ctrl_write(&port, 5, (const uint8_t *)prog, sizeof(prog) - 1u);
@@ -155,13 +157,17 @@ static void dv_04_module_e(void) {
     CHECK(memcmp(s_sink, prog, sizeof(prog) - 1u) == 0);
     /* Feed the received message into module E and push STB/rsv to core. */
     CHECK(gpib_4882_feed(&mod, (const char *)s_sink, res.bytes_confirmed));
+    CHECK(mod.esr == 0x80 && !mod.rsv);
+    REQUIRE(gpib_4882_publish(&ctx, &mod) == GPIB_OK);
+    for (unsigned i = 0; i < 10; ++i) REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(!vbus_level(&port.c.bus, VBL_SRQ));
+    gpib_4882_set_pending(&mod, false);
     CHECK(mod.esr == 0x81u); /* PON (init) + OPC bit (ESE 1 enables it) */
     CHECK(mod.ese == 0x01u);
     CHECK(mod.sre == 0x20u); /* ESB enabled for service requests */
     CHECK(mod.stb == 0x20u);
     CHECK(mod.rsv); /* MSS: ESB AND SRE.5 — the SRE gate now honored */
-    CHECK(gpib_device_set_stb(&ctx, gpib_4882_stb(&mod)) == GPIB_OK);
-    CHECK(gpib_device_service_request(&ctx, gpib_4882_rsv(&mod)) == GPIB_OK);
+    REQUIRE(gpib_4882_publish(&ctx, &mod) == GPIB_OK);
     /* SRQ appears on the bus. */
     guard = 0;
     while (!vbus_level(&port.c.bus, VBL_SRQ) && guard++ < 200) {
@@ -246,7 +252,7 @@ static void dv_05_df_overflow_fault(void) {
     CHECK(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
     CHECK(snap.fault_latched);
     CHECK(snap.fault_code == GPIB_FAULT_DF_EVENT_LOST);
-    CHECK(snap.device_events_dropped >= 1);
+    CHECK(snap.df_events_dropped == ctx.df_evt_dropped);
     CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
     CHECK(gpib_process(&ctx) == GPIB_OK);
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
@@ -460,7 +466,591 @@ static void dv_07_multiblock_dev_rx_is_rx(void) {
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
 }
 
+/* Run to ATN release and allow a fresh data-mode sample. */
+static void dv_commands(gpib_context_t *ctx, mock_ctrl_port_t *port,
+    const uint8_t *cmds, size_t count) {
+    REQUIRE(count <= sizeof(port->c.cmds));
+    mock_ctrl_cmds(port, cmds, count);
+    unsigned guard = 0;
+    while (!port->c.done && guard++ < 500)
+        REQUIRE(gpib_process(ctx) == GPIB_OK);
+    REQUIRE(guard < 500);
+    REQUIRE(gpib_process(ctx) == GPIB_OK);
+}
+
+static void dv_addressing(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t port;
+    start_dev(&ctx, &port);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x45, 0x26 }, 2);
+    CHECK(ctx.line.tk.state == GPIB_T_TACS && !ctx.line.addr.lads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x5f }, 1);
+    CHECK(ctx.line.tk.state == GPIB_T_TIDS && !ctx.line.addr.tads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x45, 0x25, 0x27 }, 3);
+    CHECK(ctx.line.ln.state == GPIB_L_LACS && !ctx.line.addr.tads);
+    CHECK(vbus_level(&port.c.bus, VBL_NRFD) && vbus_level(&port.c.bus, VBL_NDAC));
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x3f }, 1);
+    CHECK(ctx.line.ln.state == GPIB_L_LIDS && !ctx.line.addr.lads);
+    CHECK(!vbus_level(&port.c.bus, VBL_NRFD) && !vbus_level(&port.c.bus, VBL_NDAC));
+
+    REQUIRE(gpib_set_address(&ctx, (gpib_address_t){ 8, 3, true }) == GPIB_OK);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x25, 0x45, 0x63 }, 3);
+    CHECK(!ctx.line.addr.tads && !ctx.line.addr.lads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x48 }, 1);
+    CHECK(!ctx.line.addr.tads && ctx.line.tk.sec == GPIB_T_TPAS);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x63, 0x62 }, 2);
+    CHECK(!ctx.line.addr.tads && ctx.line.tk.sec == GPIB_T_TPAS);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x63 }, 1);
+    CHECK(ctx.line.addr.tads && ctx.line.tk.state == GPIB_T_TACS);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x28, 0x64 }, 2);
+    CHECK(ctx.line.addr.tads && !ctx.line.addr.lads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x63 }, 1);
+    CHECK(!ctx.line.addr.tads && ctx.line.addr.lads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x48, 0x64 }, 2);
+    CHECK(!ctx.line.addr.tads && ctx.line.addr.lads);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x63 }, 1);
+    CHECK(ctx.line.addr.tads && !ctx.line.addr.lads);
+    vbus_assert(&port.c.bus, 1, VBL_IFC);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(!ctx.line.addr.tads && ctx.line.tk.sec == GPIB_T_TPAS);
+    vbus_release(&port.c.bus, 1, VBL_IFC);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x28 }, 1);
+    CHECK(!ctx.line.addr.lads && ctx.line.ln.sec == GPIB_L_LPAS);
+    CHECK(!vbus_level(&port.c.bus, VBL_NRFD) && !vbus_level(&port.c.bus, VBL_NDAC));
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x14, 0x63 }, 2);
+    CHECK(!ctx.line.addr.lads && ctx.line.ln.sec == GPIB_L_LPIS);
+    CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
+    CHECK(gpib_process(&ctx) == GPIB_OK);
+    CHECK(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void dv_extended_data(bool tx) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t port;
+    gpib_handle_t t = { 0 }, b = { 0 };
+    gpib_result_t res;
+    start_dev(&ctx, &port);
+    fill();
+    REQUIRE(gpib_set_address(&ctx, (gpib_address_t){ 5, 3, true }) == GPIB_OK);
+    if (tx) {
+        REQUIRE(gpib_device_supply(&ctx, s_pat, 4, &t, &b) == GPIB_OK);
+        mock_ctrl_read(&port, 5, 4);
+        port.c.cmds[port.c.n_cmds++] = 0x63;
+    } else {
+        memset(s_sink, 0, sizeof(s_sink));
+        REQUIRE(gpib_device_sink(&ctx, s_sink, 4, &t, &b) == GPIB_OK);
+        mock_ctrl_write(&port, 5, s_pat, 4);
+        port.c.cmds[3] = port.c.cmds[2]; /* insert SAD before MTA(ctrl) */
+        port.c.cmds[2] = 0x63;
+        port.c.n_cmds = 4;
+    }
+    unsigned guard = 0;
+    while ((!port.c.done || gpib_result_peek(&ctx, t, &res) != GPIB_OK) &&
+           guard++ < 1000)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 1000);
+    CHECK(res.reason == GPIB_TERM_COMPLETED && res.bytes_confirmed == 4);
+    CHECK(!memcmp(tx ? port.c.rx : s_sink, s_pat, 4));
+    CHECK(tx ? port.c.rx_len == 4 : res.end_cause == GPIB_END_EOI);
+    CHECK(port.c.bus.conflicts == 0);
+    CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
+    CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
+    CHECK(gpib_process(&ctx) == GPIB_OK);
+    CHECK(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void dv_extended_poll(bool rsv) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t port;
+    start_dev(&ctx, &port);
+    REQUIRE(gpib_set_address(&ctx, (gpib_address_t){ 5, 3, true }) == GPIB_OK);
+    REQUIRE(gpib_device_set_stb(&ctx, 0x55) == GPIB_OK);
+    REQUIRE(gpib_device_service_request(&ctx, rsv) == GPIB_OK);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x18, 0x45, 0x64 }, 3);
+    CHECK(ctx.line.tk.state == GPIB_T_TIDS && ctx.line.tk.sp == GPIB_T_SPMS);
+    CHECK(!vbus_level(&port.c.bus, VBL_DAV) && !port.c.bus.dio_active[0]);
+    /* Hold ATN released for two STBs. RQS is constant throughout SPAS. */
+    mock_ctrl_read(&port, 5, 2);
+    port.c.cmds[port.c.n_cmds++] = 0x63;
+    unsigned guard = 0;
+    while (!port.c.done && guard++ < 500)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 500 && port.c.rx_len == 2);
+    CHECK(port.c.rx[0] == (rsv ? 0x55 : 0x15));
+    CHECK(port.c.rx[1] == port.c.rx[0]);
+    CHECK(ctx.line.tk.state == GPIB_T_SPAS);
+    dv_commands(&ctx, &port, (uint8_t[]){ 0x5f, 0x19 }, 2);
+    CHECK(ctx.line.tk.state == GPIB_T_TIDS && ctx.line.tk.sp == GPIB_T_SPIS);
+    CHECK(!port.c.bus.dio_active[0] && port.c.bus.conflicts == 0);
+    CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
+    CHECK(gpib_process(&ctx) == GPIB_OK);
+    CHECK(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void expect_df(gpib_context_t *ctx, gpib_df_event_kind_t kind,
+    uint8_t origin, gpib_rl_state_t state) {
+    gpib_df_event_t ev = { 0 };
+    gpib_status_t status = gpib_poll_df_event(ctx, &ev);
+    CHECK(status == GPIB_OK);
+    if (status == GPIB_OK) {
+        CHECK(ev.kind == kind);
+        if (kind == GPIB_DF_CLEAR) CHECK(ev.origin == origin);
+        if (kind == GPIB_DF_REMOTE_STATE) CHECK(ev.rl_state == state);
+    }
+}
+
+static void empty_df(gpib_context_t *ctx) {
+    gpib_df_event_t ev;
+    CHECK(gpib_poll_df_event(ctx, &ev) == GPIB_NO_RESULT);
+}
+
+static void end_df(gpib_context_t *ctx) {
+    CHECK(gpib_request_shutdown(ctx) == GPIB_OK);
+    CHECK(gpib_process(ctx) == GPIB_OK);
+    CHECK(gpib_deinit(ctx) == GPIB_OK);
+}
+
+static void dv_remote(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    vbus_assert(&p.c.bus, 1, VBL_REN);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x01, 0x26 }, 3);
+    /* GTL did not unlisten us. Foreign MLA must not re-enter REMS. */
+    CHECK(ctx.line.addr.lads && ctx.rl.state == GPIB_RL_LOCS);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    empty_df(&ctx);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25 }, 1);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    REQUIRE(gpib_device_local(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    CHECK(!ctx.rtl_pulse);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x3f, 0x11, 0x25, 0x3f, 0x01 }, 5);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LWLS);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_RWLS);
+    REQUIRE(gpib_device_local(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(!ctx.rtl_pulse && ctx.rl.state == GPIB_RL_RWLS);
+    empty_df(&ctx);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x01, 0x26 }, 3);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LWLS);
+    CHECK(ctx.rl.state == GPIB_RL_LWLS);
+    empty_df(&ctx);
+    vbus_release(&p.c.bus, 1, VBL_REN);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+static void dv_remote_le(bool locked) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    REQUIRE(gpib_set_address(&ctx, (gpib_address_t){ 5, 3, true }) == GPIB_OK);
+    vbus_assert(&p.c.bus, 1, VBL_REN);
+    gpib_rl_state_t local = locked ? GPIB_RL_LWLS : GPIB_RL_LOCS;
+    gpib_rl_state_t remote = locked ? GPIB_RL_RWLS : GPIB_RL_REMS;
+    if (locked) {
+        dv_commands(&ctx, &p, (uint8_t[]){ 0x11 }, 1);
+        expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, local);
+    }
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x63, 0x25 }, 2);
+    CHECK(ctx.rl.state == local && !ctx.line.addr.lads);
+    empty_df(&ctx);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x64, 0x08, 0x04, 0x63 }, 4);
+    CHECK(ctx.rl.state == local && !ctx.line.addr.lads);
+    empty_df(&ctx);
+    /* DIO8 set on both address bytes. DCL, SDC and GET preserve RL. */
+    dv_commands(&ctx, &p, (uint8_t[]){ 0xa5, 0xe3, 0x94, 0x84, 0x88 }, 5);
+    CHECK(ctx.rl.state == remote && ctx.line.addr.lads);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, remote);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    expect_df(&ctx, GPIB_DF_TRIGGER, 0, 0);
+    empty_df(&ctx);
+    /* Even with LADS still true, an unrelated SAD cannot select RL. */
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x01, 0x26, 0x63, 0x25, 0x64 }, 5);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, local);
+    CHECK(ctx.rl.state == local && ctx.line.addr.lads);
+    empty_df(&ctx);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x63 }, 1);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, remote);
+    vbus_assert(&p.c.bus, 1, VBL_IFC);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(!ctx.line.addr.lads && ctx.rl.state == remote);
+    vbus_release(&p.c.bus, 1, VBL_IFC);
+    vbus_release(&p.c.bus, 1, VBL_REN);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+static gpib_4882_trigger_result_t count_trigger(void *arg) {
+    ++*(unsigned *)arg;
+    return GPIB_4882_TRIGGER_DONE;
+}
+
+static void dv_common_trigger(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    unsigned starts = 0;
+    gpib_4882_ops_t ops = { .user = &starts, .trigger = count_trigger };
+    gpib_4882_t m;
+    gpib_4882_init_ex(&m, "AC,M,0,V", &ops);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x08, 0x25, 0x08, 0x3f, 0x08 }, 5);
+    gpib_df_event_t ev;
+    REQUIRE(gpib_poll_df_event(&ctx, &ev) == GPIB_OK && ev.kind == GPIB_DF_TRIGGER);
+    REQUIRE(gpib_4882_get(&m));
+    CHECK(starts == 1);
+    empty_df(&ctx);
+    REQUIRE(gpib_4882_feed(&m, "*TRG\n", 5));
+    CHECK(starts == 2 && m.esr == 128);
+    ops.pp_capable = true;
+    CHECK(gpib_4882_publish(&ctx, &m) == GPIB_UNSUPPORTED);
+    end_df(&ctx);
+}
+
+static void dv_commands_df(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x04, 0x08, 0x14, 0x14 }, 4);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    empty_df(&ctx);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x04, 0x04, 0x08, 0x08, 0x14 }, 6);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    /* Example DF consumer: events remain visible, but an in-progress
+     * measurement neither stops nor starts a second time (2.11.5). */
+    unsigned starts = 0;
+    bool busy = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        gpib_df_event_t ev;
+        REQUIRE(gpib_poll_df_event(&ctx, &ev) == GPIB_OK);
+        CHECK(ev.kind == GPIB_DF_TRIGGER);
+        if (ev.kind == GPIB_DF_TRIGGER && !busy) {
+            ++starts;
+            busy = true;
+        }
+    }
+    CHECK(starts == 1 && busy && ctx.dt.state == GPIB_DT_DTIS);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    CHECK(ctx.line.addr.lads);
+    empty_df(&ctx);
+    busy = false; /* application finished */
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x08, 0x3f, 0x08, 0x04 }, 4);
+    gpib_df_event_t next;
+    REQUIRE(gpib_poll_df_event(&ctx, &next) == GPIB_OK);
+    if (next.kind == GPIB_DF_TRIGGER && !busy) ++starts;
+    CHECK(starts == 2);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+/* Delay T3 by keeping the clock fixed. The ACDS level and the single
+ * event on entry are distinct. DAV stays asserted throughout. */
+static void dv_hold_acds(bool clear) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25 }, 1);
+    mock_ctrl_cmds(&p, (uint8_t[]){ clear ? 0x04 : 0x08 }, 1);
+    unsigned guard = 0;
+    while (ctx.line.ah.state != GPIB_AH_ACDS && guard++ < 100)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 100);
+    expect_df(&ctx, clear ? GPIB_DF_CLEAR : GPIB_DF_TRIGGER, 0x04, 0);
+    for (unsigned i = 0; i < 3; ++i) {
+        --p.c.now_us; /* mock advances one tick per read */
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+        CHECK(ctx.line.ah.state == GPIB_AH_ACDS);
+        CHECK(clear ? ctx.dc.state == GPIB_DC_DCAS : ctx.dt.state == GPIB_DT_DTAS);
+        empty_df(&ctx);
+    }
+    while (!p.c.done && guard++ < 200)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 200);
+    CHECK(ctx.dc.state == GPIB_DC_DCIS && ctx.dt.state == GPIB_DT_DTIS);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+static void dv_srq_edge(bool pending) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    REQUIRE(gpib_device_set_stb(&ctx, 0x4a) == GPIB_OK);
+    REQUIRE(gpib_device_service_request(&ctx, pending) == GPIB_OK);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x18 }, 1);
+    CHECK(vbus_level(&p.c.bus, VBL_SRQ) == pending);
+    mock_ctrl_read(&p, 5, 1);
+    unsigned guard = 0;
+    while (ctx.line.tk.state != GPIB_T_SPAS && guard++ < 100)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 100);
+    CHECK(ctx.sr.state == (pending ? GPIB_SR_APRS : GPIB_SR_NPRS));
+    CHECK(!vbus_level(&p.c.bus, VBL_SRQ));
+    /* Changing rsv during SPAS cannot change the current RQS. */
+    REQUIRE(gpib_device_service_request(&ctx, !pending) == GPIB_OK);
+    while (!p.c.done && guard++ < 200) {
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+        CHECK(!vbus_level(&p.c.bus, VBL_SRQ));
+    }
+    REQUIRE(guard < 200 && p.c.rx_len == 1);
+    CHECK(p.c.rx[0] == (pending ? 0x4a : 0x0a));
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x19, 0x5f }, 2);
+    CHECK(vbus_level(&p.c.bus, VBL_SRQ) == !pending);
+    REQUIRE(gpib_device_service_request(&ctx, true) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    vbus_assert(&p.c.bus, 1, VBL_IFC);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(ctx.sr.state == GPIB_SR_SRQS && vbus_level(&p.c.bus, VBL_SRQ));
+    vbus_release(&p.c.bus, 1, VBL_IFC);
+    REQUIRE(gpib_device_service_request(&ctx, false) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(ctx.sr.state == GPIB_SR_NPRS && !vbus_level(&p.c.bus, VBL_SRQ));
+    end_df(&ctx);
+}
+
+/* Drain every raw command while deliberately letting only DF overflow. */
+static void dv_df_counter(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    gpib_fault_snapshot_t snap;
+    start_dev(&ctx, &p);
+    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS + 2u; ++i) {
+        uint8_t raw = 0;
+        dv_commands(&ctx, &p, (uint8_t[]){ 0x14 }, 1);
+        CHECK(gpib_poll_device_event(&ctx, &raw) == GPIB_OK && raw == 0x14);
+        if (i + 1 == GPIB_CFG_DF_EVENTS) CHECK(!ctx.fault_latched);
+    }
+    REQUIRE(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
+    CHECK(snap.fault_latched && snap.fault_code == GPIB_FAULT_DF_EVENT_LOST);
+    CHECK(snap.device_events_dropped == 0);
+    CHECK(snap.df_events_dropped == 2);
+    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS; ++i)
+        expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+/* Gate a local request on the exact sample that accepts LLO. Use
+ * single bus steps to avoid coupling the test to PROCESS_BUDGET. */
+static void dv_local_race(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    vbus_assert(&p.c.bus, 1, VBL_REN);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x3f }, 2);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    /* Enter the sequencer's device wait path, as after a finished block. */
+    ctx.line.seq = GPIB_LSEQ_DEV_WAIT;
+    vbus_attach_as(&p.c.bus, 2);
+    vbus_assert(&p.c.bus, 2, VBL_ATN);
+    for (unsigned i = 0; i < 10 && ctx.line.ah.state != GPIB_AH_ACRS; ++i)
+        gpib_lineexec_step(&ctx);
+    REQUIRE(ctx.line.ah.state == GPIB_AH_ACRS);
+    vbus_drive_dio(&p.c.bus, 2, 0x11);
+    vbus_assert(&p.c.bus, 2, VBL_DAV);
+    REQUIRE(gpib_device_local(&ctx) == GPIB_OK);
+    gpib_lineexec_step(&ctx);
+    REQUIRE(ctx.line.ah.state == GPIB_AH_ACDS);
+    CHECK(!ctx.rtl_pulse && ctx.rl.state == GPIB_RL_RWLS);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_RWLS);
+    empty_df(&ctx);
+    gpib_lineexec_step(&ctx);
+    vbus_release(&p.c.bus, 2, VBL_DAV);
+    vbus_release_dio(&p.c.bus, 2);
+    gpib_lineexec_step(&ctx);
+    vbus_release(&p.c.bus, 2, VBL_ATN);
+    vbus_release(&p.c.bus, 1, VBL_REN);
+    gpib_lineexec_step(&ctx);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    end_df(&ctx);
+}
+
+/* Enter the command observer used after the bus is taken over. */
+static void dv_observer(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    start_dev(&ctx, &p);
+    vbus_assert(&p.c.bus, 1, VBL_REN);
+    ctx.line.seq = GPIB_LSEQ_LISTEN_CMDS;
+    vbus_attach_as(&p.c.bus, 2);
+    vbus_assert(&p.c.bus, 2, VBL_ATN);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x08, 0x04, 0x3f, 0x08, 0x14 }, 6);
+    vbus_release(&p.c.bus, 2, VBL_ATN);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(ctx.line.seq == GPIB_LSEQ_IDLE);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    expect_df(&ctx, GPIB_DF_TRIGGER, 0, 0);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    empty_df(&ctx);
+    end_df(&ctx);
+}
+
+static void dv_ren_during_data(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    gpib_handle_t t = { 0 }, b = { 0 };
+    gpib_result_t res;
+    static const uint8_t bytes[] = {
+        0x14, 0x04, 0x08, 0x01, 0x11, 0x14, 0x04, 0x08,
+        0x14, 0x04, 0x08, 0x01, 0x11, 0x14, 0x04, 0x08
+    };
+    start_dev(&ctx, &p);
+    vbus_assert(&p.c.bus, 1, VBL_REN);
+    REQUIRE(gpib_device_sink(&ctx, s_sink, sizeof(s_sink), &t, &b) == GPIB_OK);
+    mock_ctrl_write(&p, 5, bytes, sizeof(bytes));
+    unsigned guard = 0;
+    while (p.c.tx_pos < 1 && guard++ < 500)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 500 && !p.c.done);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    vbus_release(&p.c.bus, 1, VBL_REN);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(!p.c.done);
+    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
+    while ((!p.c.done || gpib_result_peek(&ctx, t, &res) != GPIB_OK) &&
+           guard++ < 1000)
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(guard < 1000 && res.reason == GPIB_TERM_COMPLETED);
+    CHECK(res.bytes_confirmed == sizeof(bytes));
+    CHECK(!memcmp(s_sink, bytes, sizeof(bytes)));
+    empty_df(&ctx); /* payload bytes resembling GET, SDC etc. are data */
+    CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
+    end_df(&ctx);
+}
+
+/* Participant 2 supplies IDY independently of the scripted commands.
+ * Observe one exchange at a time, including the first after a handoff. */
+static void dv_pp(bool observer, bool tx) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_ctrl_port_t p;
+    mock_ctrl_init(&p, 0);
+    gpib_init_params_t ip = { .own_address = { 5, 3, true },
+        .pp_capable = true, .port = &p.base };
+    REQUIRE(gpib_init(&ctx, &ip) == GPIB_OK);
+    REQUIRE(gpib_start(&ctx) == GPIB_OK);
+    vbus_t *bus = &p.c.bus;
+    vbus_attach_as(bus, 2);
+    if (observer) {
+        ctx.line.seq = GPIB_LSEQ_LISTEN_CMDS;
+        vbus_assert(bus, 2, VBL_ATN);
+    }
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x64, 5, 0x63 }, 4);
+    CHECK(ctx.pp.cfg == GPIB_PP_PUCS && ctx.pp.state == GPIB_PP_PPIS);
+    CHECK(!ctx.line.addr.lads);
+    /* MLA+MSA, PPC, PPE(S=0,PPR8), DCL. DIO8 has no command meaning. */
+    dv_commands(&ctx, &p, (uint8_t[]){ 0xa5, 0xe3, 0x85, 0xe7, 0x14 }, 5);
+    if (tx) dv_commands(&ctx, &p, (uint8_t[]){ 0x45, 0x63 }, 2);
+    CHECK(ctx.pp.state == GPIB_PP_PPSS && ctx.pp.cfg == GPIB_PP_PUCS);
+    CHECK(ctx.pp.dio_line == 7 && !ctx.pp.sense);
+    vbus_assert(bus, 2, VBL_ATN);
+    if (!observer) ctx.line.seq = GPIB_LSEQ_DEV_WAIT;
+    gpib_lineexec_step(&ctx);
+    CHECK(!ctx.line.pp_drove_dio);
+    vbus_assert(bus, 2, VBL_EOI);
+    gpib_lineexec_step(&ctx);
+    CHECK(ctx.pp.state == GPIB_PP_PPAS && ctx.line.pp_drove_dio);
+    CHECK(bus->pp_active[0] && bus->pp_value[0] == 0x80 && !bus->dio_active[0]);
+    /* PP1 sense is zero. Enabling ESB as the ist source must release DIO8. */
+    gpib_4882_t module;
+    const gpib_4882_ops_t ops = { .pp_capable = true };
+    gpib_4882_init_ex(&module, "AC,M,0,V", &ops);
+    const char enable[] = "*CLS;*ESE 1;*OPC;*PRE 32;*IST?\n";
+    REQUIRE(gpib_4882_feed(&module, enable, sizeof(enable)-1));
+    CHECK(module.resp_len == 1 && module.resp[0] == '1');
+    gpib_4882_response_consumed(&module);
+    REQUIRE(gpib_4882_publish(&ctx, &module) == GPIB_OK);
+    CHECK(ctx.pp_ist && ctx.device_stb == 32 && !ctx.device_rsv);
+    gpib_lineexec_step(&ctx);
+    CHECK(ctx.pp.state == GPIB_PP_PPAS && !ctx.line.pp_drove_dio);
+    CHECK(!bus->pp_active[0] && !bus->dio_active[0]);
+    REQUIRE(gpib_4882_feed(&module, "*CLS\n", 5));
+    REQUIRE(gpib_4882_publish(&ctx, &module) == GPIB_OK);
+    CHECK(!ctx.pp_ist && module.pre == 32);
+    gpib_lineexec_step(&ctx);
+    CHECK(bus->pp_active[0]);
+    if (observer) {
+        vbus_release(bus, 2, VBL_EOI);
+        gpib_lineexec_step(&ctx);
+        CHECK(ctx.pp.state == GPIB_PP_PPSS && !bus->pp_active[0]);
+        vbus_release(bus, 2, VBL_ATN);
+        gpib_lineexec_step(&ctx);
+        CHECK(ctx.line.seq == GPIB_LSEQ_IDLE);
+    } else {
+        /* Release PPR before handing DIO to the pending exchange. */
+        gpib_handle_t t = { 0 }, b = { 0 };
+        if (tx)
+            REQUIRE(gpib_device_supply(&ctx, s_pat, sizeof(s_pat), &t, &b) == GPIB_OK);
+        else
+            REQUIRE(gpib_device_sink(&ctx, s_sink, sizeof(s_sink), &t, &b) == GPIB_OK);
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+        REQUIRE(ctx.line.seq == GPIB_LSEQ_DEV_WAIT);
+        vbus_release(bus, 2, VBL_ATN);
+        gpib_lineexec_step(&ctx);
+        CHECK(ctx.line.seq == (tx ? GPIB_LSEQ_DATA_TX : GPIB_LSEQ_DATA_RX));
+        CHECK(ctx.pp.state == GPIB_PP_PPSS && !ctx.line.pp_drove_dio);
+        CHECK(!bus->pp_active[0] && !bus->dio_active[0]);
+        /* The next IDY interrupts this exchange. Answer on its first sample. */
+        vbus_assert(bus, 2, VBL_ATN);
+        gpib_lineexec_step(&ctx);
+        CHECK(ctx.pp.state == GPIB_PP_PPAS && bus->pp_active[0]);
+        vbus_release(bus, 2, VBL_EOI);
+        vbus_release(bus, 2, VBL_ATN);
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+        gpib_result_t r;
+        REQUIRE(gpib_result_peek(&ctx, t, &r) == GPIB_OK);
+        CHECK(r.reason == GPIB_TERM_PHASE_INTERRUPTED && r.bytes_confirmed == 0);
+        CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
+        CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
+    }
+    CHECK(!ctx.line.pp_drove_dio && !bus->pp_active[0] && !bus->dio_active[0]);
+    CHECK(bus->conflicts == 0);
+    vbus_assert(bus, 2, VBL_IFC);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    vbus_release(bus, 2, VBL_IFC);
+    CHECK(!ctx.line.addr.lads && ctx.pp.state == GPIB_PP_PPSS);
+    vbus_assert(bus, 2, VBL_ATN);
+    vbus_assert(bus, 2, VBL_EOI);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    CHECK(bus->pp_active[0] && bus->pp_value[0] == 0x80);
+    end_df(&ctx);
+    CHECK(vbus_participant_clean(bus, 0));
+}
+
 void suite_devmode(void) {
+    dv_pp(false, false);
+    dv_pp(false, true);
+    dv_pp(true, false);
+    dv_local_race();
+    dv_observer();
+    dv_ren_during_data();
+    dv_remote();
+    dv_remote_le(false);
+    dv_remote_le(true);
+    dv_common_trigger();
+    dv_commands_df();
+    dv_hold_acds(false);
+    dv_hold_acds(true);
+    dv_srq_edge(false);
+    dv_srq_edge(true);
+    dv_df_counter();
+    dv_addressing();
+    dv_extended_data(false);
+    dv_extended_data(true);
+    dv_extended_poll(false);
+    dv_extended_poll(true);
     dv_01_supply();
     dv_02_sink();
     dv_03_service_channel();

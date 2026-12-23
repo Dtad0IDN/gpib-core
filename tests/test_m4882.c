@@ -115,19 +115,16 @@ static void m4882_queries(void) {
     CHECK(gpib_4882_feed(&m, "*OPC?\n", sizeof("*OPC?\n") - 1u));
     r = gpib_4882_response(&m, &len);
     CHECK(r != NULL && len == 1 && r[0] == '1');
-    /* Response-area overflow -> Query Error (488.2 6.3.2): the message
-     * is dropped, QYE set, no partial units appended, the flag clears
-     * with the next message. */
+    /* 6.5.7: queries after arbitrary ASCII are suppressed. Do not
+     * count a QYE caused by an older, unread reply as evidence. */
+    gpib_4882_response_consumed(&m);
+    CHECK(gpib_4882_feed(&m, "*CLS;*OPC\n", 10));
     {
-        char big[160];
-        int w = 0;
-        for (int i = 0; i < 8; i++) {
-            w += sprintf(&big[w], "*IDN?;");
-        }
-        w += sprintf(&big[w], "*OPC?\n");
-        CHECK(gpib_4882_feed(&m, big, (size_t)w));
-        CHECK((m.esr & 0x04u) != 0u); /* QYE fired on overflow */
-        CHECK((m.esr & ~0x04u) == 0x01u); /* prior OPC only, no new bits */
+        const char q[] = "*IDN?;*IDN?;*OPC?\n";
+        CHECK(gpib_4882_feed(&m, q, sizeof(q)-1));
+        CHECK(m.esr == 0x05u);
+        r = gpib_4882_response(&m, &len);
+        CHECK(r && len == 20 && !memcmp(r, "KILO,GPIB-CORE,0,1.0", 20));
         /* *CLS clears QYE; the *OPC? QUERY does not set the OPC bit
          * (only the *OPC command does, 488.2 10.18). */
         CHECK(gpib_4882_feed(&m, "*CLS\n*OPC?\n",
@@ -187,22 +184,20 @@ static void m4882_audit_regressions(void) {
     r = gpib_4882_response(&m, &len);
     CHECK(r != NULL && len == 20); /* the NEW response is intact */
 
-    /* F24: an overflowed response is dropped COMPLETELY -- a truncated
-     * prefix must not be readable back. */
+    /* This once overflowed the 96-byte buffer. Both profiles now fit it. */
     CHECK(gpib_4882_feed(&m, "*CLS\n", 5));
     {
-        char big[160];
-        int w = 0;
-        for (int i = 0; i < 8; i++) {
-            w += sprintf(&big[w], "*IDN?;");
-        }
-        w += sprintf(&big[w], "\n");
-        CHECK(gpib_4882_feed(&m, big, (size_t)w));
-        CHECK((m.esr & 0x04u) != 0u); /* QYE */
+        /* Seven three-digit NR1 units + separators + 71 bytes.
+         * Multiple *IDN? units would exercise a different rule. */
+        const char q[] = "*ESE 255;*ESE?;*ESE?;*ESE?;*ESE?;*ESE?;*ESE?;*ESE?;*IDN?\n";
+        gpib_4882_init(&m, "AC,0123456789012345678901234567890123456789012345678901234567890123,0,V");
+        CHECK(gpib_4882_feed(&m, q, sizeof(q)-1));
         r = gpib_4882_response(&m, &len);
-        CHECK(r == NULL && len == 0); /* dropped, not partial */
+        CHECK(!m.resp_overflow && !(m.esr & 4u));
+        CHECK(r && len == 99);
     }
 
+    gpib_4882_init(&m, "KILO,GPIB-CORE,0,1.0");
     /* F25: FULL-token matching -- near-miss headers are CME, not
      * aliases. "*ESEEVIL" shares the "*ESE" prefix; "*IDN?X" adds
      * garbage after the '?'; "*CLS?" queries a non-query. */
@@ -234,9 +229,9 @@ static void m4882_audit_regressions(void) {
     CHECK(gpib_4882_feed(&m, "*CLS\n", 5));
     CHECK(m.esr == 0u);
     {
-        char big[130];
+        char big[GPIB_4882_INPUT_LIMIT + 2u];
         int w = 0;
-        for (int i = 0; i < 100; i++) {
+        for (unsigned i = 0; i <= GPIB_4882_INPUT_LIMIT; i++) {
             big[w++] = 'A';
         }
         big[w++] = '\n'; /* overflow line terminates by NL */
@@ -245,7 +240,7 @@ static void m4882_audit_regressions(void) {
         /* Now the same but END-terminated (no NL at all). */
         CHECK(gpib_4882_feed(&m, "*CLS\n", 5));
         w = 0;
-        for (int i = 0; i < 100; i++) {
+        for (unsigned i = 0; i <= GPIB_4882_INPUT_LIMIT; i++) {
             big[w++] = 'A';
         }
         CHECK(!gpib_4882_feed(&m, big, (size_t)w)); /* buffered */

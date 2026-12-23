@@ -79,6 +79,20 @@ bool vbus_level(const vbus_t *b, vbus_line_t line) {
     return false;
 }
 
+/* Adapt drive_data to the two electrical modes. During IDY, a PP
+ * responder contributes a mask, not a talker byte. A release must
+ * work even after the controller has removed ATN or EOI. */
+void vbus_port_data(vbus_t *b, int id, const uint8_t *dio) {
+    if (dio == NULL) {
+        vbus_release_dio(b, id);
+        vbus_pp_release(b, id);
+    } else if (vbus_level(b, VBL_ATN) && vbus_level(b, VBL_EOI)) {
+        vbus_pp_drive(b, id, *dio);
+    } else {
+        vbus_drive_dio(b, id, *dio);
+    }
+}
+
 void vbus_drive_dio(vbus_t *b, int id, uint8_t value) {
     if (id < 0 || id >= VBUS_MAX_PART || !b->attached[id]) {
         return;

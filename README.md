@@ -6,10 +6,10 @@ Portable IEEE 488.1/488.2 (GPIB) protocol core for MCU targets.
 
 **[Quickstart (EN)](QUICKSTART.md) | [Quickstart (RU)](QUICKSTART_RU.md)**
 
-- **Language:** C11, zero heap, single static context (2408/1216 bytes full/min)
+- **Language:** C11, zero heap, single static context (1672/944 bytes full/min)
 - **Roles:** Controller and Device from one codebase (`GPIB_CFG_ROLE`)
 - **Standards:** IEEE 488.1-1987 (all interface functions) + IEEE 488.2-1992 (controller protocols, module E helper)
-- **Verification:** 177 199 checks, 0 failures; independent wire oracle + chaos stress + mutation-tested regressions
+- **Verification:** 830 338 checks, 0 failures; independent wire oracle + chaos stress + mutation-tested regressions
 
 ## Quick start
 
@@ -21,12 +21,18 @@ Seven binaries, all must exit 0:
 
 | Binary | Checks | Purpose |
 |---|---|---|
-| `test_s1` | 177 199 | Controller-role: 25 suites (lifecycle, ledger, FSMs, E2E, oracle, chaos stress) |
-| `test_device` | 666 | Device-role E2E against a simulated controller |
-| `matrix_c/d_full/min` | 4 x 35 | Role x profile CI matrix with RAM report |
-| `test_bigcfg` | 14 | Compile-time border configuration |
+| `test_s1` | 612 544 | Controller-role: 39 suites (lifecycle, ledger, FSMs, E2E, oracle, chaos stress) |
+| `test_device` | 217 617 | Device-role E2E against a simulated controller |
+| `matrix_c/d_full/min` | 2 × 35 + 2 × 33 | Role x profile CI matrix with RAM report |
+| `test_bigcfg` | 41 | Compile-time border configuration |
 
 Single suite: `build\test_s1.exe --suite oracle` (or `stress`, `lineexec`, etc.)
+
+[SH/AH test matrix (Russian)](docs/IEEE488_SH_AH_RU.md) · [T, TE, L and LE test matrix (Russian)](docs/IEEE488_T_TE_L_LE_RU.md) · [SR, RL, DC and DT test matrix (Russian)](docs/IEEE488_SR_RL_DC_DT_RU.md) · [PP test matrix (Russian)](docs/IEEE488_PP_RU.md) · [Controller test matrix (Russian)](docs/IEEE488_C_RU.md) · [Asynchronous events (Russian)](docs/IEEE488_ASYNC_RU.md) · [IEEE 488.2 §16 (Russian)](docs/IEEE488_2_16_RU.md) · [IEEE 488.2 §17 (Russian)](docs/IEEE488_2_17_RU.md) · [IEEE 488.2 §§6–9 (Russian)](docs/IEEE488_2_6_9_RU.md) · [IEEE 488.2 §10 (Russian)](docs/IEEE488_2_10_RU.md) · [IEEE 488.2 §11 (Russian)](docs/IEEE488_2_11_RU.md) · [IEEE 488.2 §12 (Russian)](docs/IEEE488_2_12_RU.md) · [IEEE 488.1 §2.13 and 4 KiB buffers (Russian)](docs/IEEE488_1_2_13_RU.md) · [C6 → C5, tcs, 1/4 KiB](docs/IEEE488_C5_RU.md)
+
+Module E defaults to two 1024-byte buffers. Define `GPIB_CFG_4882_4K` across the build for two 4096-byte buffers. This leaves borrowed GPIB payloads and the ATN command limit unchanged. With the larger buffers `test_s1` runs 622,199 checks and `test_device` runs 227,272.
+
+In line mode a command following a receive automatically uses synchronous takeover. Use `gpib_take_control_sync()` for ATN without a command byte. Clean and rebuild the application and core when upgrading from revision 17. The default `gpib_4882_t` now occupies 2180 bytes on Cortex-M4.
 
 Linux/CMake: `cmake -S . -B build && cmake --build build && ctest`
 
@@ -72,7 +78,8 @@ the five callbacks; the core is platform-independent C11.
 | `include/gpib/gpib_storage.h` | Context layout + fingerprint |
 | `include/gpib/gpib_4882.h` | Module E helper API |
 | `src/` | 11 implementation files (see @file docs) |
-| `tests/` | 25 suites, 45+ files |
+| `include/gpib/gpib_4882_codec.h` | Strings, blocks and binary fields |
+| `tests/` | 39 suites, 45+ files |
 | `docs/norms/` | Verified normative extracts |
 | `doc/html/` | Generated Doxygen documentation |
 
@@ -145,8 +152,9 @@ API functions, and internal implementation.
 
 ## Status
 
-Host-level implementation is complete and audit-hardened. Both roles pass
-all tests. Remaining work is hardware-specific:
+Both roles pass the host checks for the documented profiles. Further work includes
+
+- C5 synchronous takeover and a controller requirements audit
 
 - Level-2 port adapters (STM32H743, ESP32, bit-bang)
 - VT bench validation (real transceiver timings T1-T10)

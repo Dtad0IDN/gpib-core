@@ -3,8 +3,15 @@
  * @brief Transaction and block record management: reservation, terminalization, free-slot finding, result publication.
  */
 #include <stddef.h>
+#include <string.h>
 
 #include "gpib_internal.h"
+
+/* Keep the private codes lossless when extending the corresponding enums. */
+_Static_assert(BLOCK_RESULT_READY <= UINT8_MAX, "block state exceeds one byte");
+_Static_assert(GPIB_UNSUPPORTED <= UINT8_MAX, "status exceeds one byte");
+_Static_assert(GPIB_TERM_IFC <= UINT8_MAX, "reason exceeds one byte");
+_Static_assert(GPIB_END_CHAR <= UINT8_MAX, "end cause exceeds one byte");
 
 int gpib_ledger_find_free_txn(const struct gpib_context *ctx) {
     for (int i = 0; i < GPIB_CFG_MAX_OPERATIONS; i++) {
@@ -114,6 +121,11 @@ void gpib_ledger_try_publish_txn(struct gpib_context *ctx, uint16_t txn_slot,
          * record first; no falsely final result is published. */
         return;
     }
+    /* Capture the active union member before the first result write.
+     * Canceled polls that never ran have a zero byte from submit. */
+    uint8_t stb = (t->kind == GPIB_REQ_SPOLL || t->kind == GPIB_REQ_PPOLL)
+                      ? t->poll_byte : 0u;
+    memset(&t->result, 0, sizeof(t->result));
     t->result.status = status;
     t->result.reason = reason;
     t->result.end_cause = end;
@@ -126,15 +138,14 @@ void gpib_ledger_try_publish_txn(struct gpib_context *ctx, uint16_t txn_slot,
     t->result.last_byte_uncertain = false;
     for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; i++) {
         struct gpib_block_record *b = &ctx->block[i];
-        if (b->txn_slot == txn_slot &&
+        if (b->state == BLOCK_RESULT_READY && b->txn_slot == txn_slot &&
             b->txn_generation == t->generation &&
             b->result.last_byte_uncertain) {
             t->result.last_byte_uncertain = true;
             break;
         }
     }
-    t->result.stb = (t->kind == GPIB_REQ_SPOLL) ? t->spoll_stb
-        : (t->kind == GPIB_REQ_PPOLL) ? t->ppr_byte : 0u;
+    t->result.stb = stb;
     t->state = TXN_RESULT_READY;
 }
 
@@ -146,7 +157,7 @@ bool gpib_ledger_all_terminal(const struct gpib_context *ctx) {
         }
     }
     for (int i = 0; i < GPIB_CFG_MAX_BLOCKS; i++) {
-        gpib_block_state_t st = ctx->block[i].state;
+        gpib_block_state_t st = (gpib_block_state_t)ctx->block[i].state;
         if (st == BLOCK_APP_OWNED || st == BLOCK_RESULT_READY) {
             continue;
         }

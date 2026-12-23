@@ -22,8 +22,20 @@ cmake -S . -B build && cmake --build build && cd build && ctest
 
 All tests must pass (exit code 0). You should see:
 ```
-S1/S2: checks=177199 failures=0
-DEVICE: checks=666 failures=0
+S1/S2: checks=612544 failures=0
+DEVICE: checks=217617 failures=0
+```
+
+The default Module E buffers are 1 KiB each. For two 4 KiB Module E buffers run the following from the project root. For CubeIDE define `GPIB_CFG_4882_4K` for the core and the application. Leave it undefined for the default build. Clean and rebuild all objects when switching profiles.
+
+```sh
+cmake -S . -B build-4k -DGPIB_CFG_4882_4K=ON
+cmake --build build-4k
+ctest --test-dir build-4k --output-on-failure
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1 -Messages4K
 ```
 
 ## 3. Link into your project
@@ -36,7 +48,7 @@ no library to build, just compile the sources alongside your code.
 add_library(gpib-core STATIC
     src/core.c src/submit.c src/results.c src/ledger.c
     src/executor.c src/trace.c src/proto.c src/lineexec.c
-    src/mod4882.c src/epoch.c src/port_null.c
+    src/mod4882.c src/codec4882.c src/protocols.c src/epoch.c src/port_null.c
 )
 target_include_directories(gpib-core PUBLIC include)
 ```
@@ -175,7 +187,26 @@ int main(void) {
 
 ## 6. Device: respond to a controller
 
+Fill in the application handlers below. Use gpib_poll_df_event for device actions. The separate raw queue gpib_poll_device_event can include commands for other instruments. The fault snapshot counts losses separately in df_events_dropped and device_events_dropped.
+
 ```c
+static void dispatch_events(gpib_context_t *ctx) {
+    gpib_df_event_t ev;
+    while (gpib_poll_df_event(ctx, &ev) == GPIB_OK) {
+        switch (ev.kind) {
+        case GPIB_DF_CLEAR:
+            /* Clear the device functions. ev.origin holds DCL or SDC. */
+            break;
+        case GPIB_DF_TRIGGER:
+            /* Start only if the previous measurement is complete. */
+            break;
+        case GPIB_DF_REMOTE_STATE:
+            /* Apply ev.rl_state to the local controls. */
+            break;
+        }
+    }
+}
+
 int main(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     gpib_init(&ctx, &(gpib_init_params_t){
@@ -193,11 +224,7 @@ int main(void) {
     gpib_result_t res;
     while (gpib_result_peek(&ctx, t, &res) != GPIB_OK) {
         gpib_process(&ctx);
-        /* Check for device commands (GET, DCL, etc.) */
-        uint8_t cmd;
-        while (gpib_poll_device_event(&ctx, &cmd) == GPIB_OK) {
-            /* Handle trigger, clear, remote/local... */
-        }
+        dispatch_events(&ctx);
     }
 
     if (res.reason == GPIB_TERM_COMPLETED) {
@@ -210,6 +237,7 @@ int main(void) {
     gpib_device_supply(&ctx, "HELLO\n", 6, &t, &b);
     while (gpib_result_peek(&ctx, t, &res) != GPIB_OK) {
         gpib_process(&ctx);
+        dispatch_events(&ctx);
     }
     gpib_result_ack(&ctx, b);
     gpib_result_ack(&ctx, t);

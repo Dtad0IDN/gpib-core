@@ -101,6 +101,7 @@ gpib_addr_event_t gpib_addr_step(gpib_addr_engine_t *e,
     case GPIB_CMD_MLA:
         if (cmd->arg == e->own_primary) {
             e->lads = true;
+            e->tads = false; /* T6/L4 primary profile */
         }
         /* MLA of another device never unlistens: multicast basis. */
         break;
@@ -197,7 +198,8 @@ void gpib_talker_step(gpib_talker_t *t, const gpib_t_in_t *in,
                    in->cmd.arg == t->own_primary;
     bool ota = in->cmd_valid && in->cmd.cls == GPIB_CMD_MTA &&
                in->cmd.arg != t->own_primary;
-    bool mla = in->cmd_valid && in->cmd.cls == GPIB_CMD_MLA;
+    bool mla_own = in->cmd_valid && in->cmd.cls == GPIB_CMD_MLA &&
+                   in->cmd.arg == t->own_primary;
     /* UNT untalks every talker (the extract table omits this arrow; it is
      * the standard's Untalk semantics). */
     bool unt = in->cmd_valid && in->cmd.cls == GPIB_CMD_UNT;
@@ -223,8 +225,8 @@ void gpib_talker_step(gpib_talker_t *t, const gpib_t_in_t *in,
             /* Disarm only on a PRIMARY command that is not our MTA
              * (extract: PCG && !MTA && ACDS). Secondary commands (MSA/OSA)
              * do NOT disarm the pair. */
-            if (in->ifc || (in->cmd_valid &&
-                            in->cmd.cls != GPIB_CMD_SECONDARY && !mta_own)) {
+            if (in->cmd_valid && in->cmd.cls != GPIB_CMD_SECONDARY &&
+                !mta_own) {
                 t->sec = GPIB_T_TPIS;
             }
             break;
@@ -259,10 +261,11 @@ void gpib_talker_step(gpib_talker_t *t, const gpib_t_in_t *in,
             out->talk_released = true;
         } else if (t->secondary_capable && osa && t->sec == GPIB_T_TPAS) {
             t->state = GPIB_T_TIDS;
-            t->sec = GPIB_T_TPIS;
+            /* OSA ends TADS, not TPAS (2.5.3.8). */
             out->talk_released = true;
-        } else if (t->unaddr_on_mla && mla) {
-            t->state = GPIB_T_TIDS; /* T5-T8 feature */
+        } else if (t->unaddr_on_mla &&
+                   (t->secondary_capable ? msa_own && in->lpas : mla_own)) {
+            t->state = GPIB_T_TIDS; /* T5-T8 or TE5-TE8 */
             out->talk_released = true;
         } else if (!in->atn) {
             if (t->serial_poll_capable && t->sp == GPIB_T_SPMS) {
@@ -320,7 +323,6 @@ void gpib_listener_step(gpib_listener_t *l, const gpib_l_in_t *in,
                    in->cmd.arg == l->own_primary;
     bool mta_own = in->cmd_valid && in->cmd.cls == GPIB_CMD_MTA &&
                    in->cmd.arg == l->own_primary;
-    (void)mta_own; /* used only in the L3/L4 branch below */
     bool unl = in->cmd_valid && in->cmd.cls == GPIB_CMD_UNL;
     /* LE secondary pair: LPIS --MLA&&ACDS--> LPAS; LPAS --PCG&&!MLA--> LPIS */
     bool msa_own = in->cmd_valid && in->cmd.cls == GPIB_CMD_SECONDARY &&
@@ -338,8 +340,8 @@ void gpib_listener_step(gpib_listener_t *l, const gpib_l_in_t *in,
             /* Disarm only on a PRIMARY command that is not our MLA
              * (extract: PCG && !MLA && ACDS). Secondary commands do NOT
              * disarm the pair. */
-            if (in->ifc || (in->cmd_valid &&
-                            in->cmd.cls != GPIB_CMD_SECONDARY && !mla_own)) {
+            if (in->cmd_valid && in->cmd.cls != GPIB_CMD_SECONDARY &&
+                !mla_own) {
                 l->sec = GPIB_L_LPIS;
             }
             break;
@@ -359,9 +361,8 @@ void gpib_listener_step(gpib_listener_t *l, const gpib_l_in_t *in,
                          (in->ltn && in->cacs))) {
             l->state = GPIB_L_LADS;
             out->listen_addressed = true;
-            /* A05: do NOT consume LPAS at addressing (488.1 2.6.3.5:
-             * LPAS exits on PCG&&!MLA) -- a later OSA must still find
-             * the pair armed for the cross-unaddress. */
+            /* A later SAD can select another listener without
+             * revoking this one (2.6.3.2 and 2.6.3.5). */
         }
         break;
     case GPIB_L_LADS:
@@ -374,8 +375,9 @@ void gpib_listener_step(gpib_listener_t *l, const gpib_l_in_t *in,
         } else if (in->lun && in->cacs) {
             l->state = GPIB_L_LIDS;
             out->listen_released = true;
-        } else if (l->unaddr_on_mta && mta_own) {
-            /* L3/L4 feature: being talk-addressed unstens the listener. */
+        } else if (l->unaddr_on_mta &&
+                   (l->secondary_capable ? msa_own && in->tpas : mta_own)) {
+            /* L3/L4 or LE3/LE4: our complete talk address. */
             l->state = GPIB_L_LIDS;
             out->listen_released = true;
         } else if (!in->atn) {
@@ -431,23 +433,10 @@ void gpib_sr_step(gpib_sr_t *sr, const gpib_sr_in_t *in, gpib_sr_out_t *out) {
 /* --- Controller function (--2.12), five independent groups ----------------- */
 
 void gpib_controller_init(gpib_controller_t *c) {
-    c->main = GPIB_C_CIDS;
-    c->srq = GPIB_C_CSNS;
-    c->sc = GPIB_C_SNAS;
-    c->ifc = GPIB_C_SIIS;
-    c->ren = GPIB_C_SRIS;
-    c->main_hold = false;
-    c->ifc_hold = false;
-    c->ren_hold = false;
-    c->main_deadline = 0;
-    c->ifc_deadline = 0;
-    c->ren_deadline = 0;
-    /* R6-01: EVERY field must be written -- a field-by-field init leaves
-     * stale memory alive; a poisoned ren_released_us made the REN
-     * re-assertion deadline unreachable and REN deterministically dead.
-     * Time zero is the wire-on instant: REN has been FALSE since power
-     * up, so the first sre only waits out the remaining T8 window. */
-    c->ren_released_us = 0;
+    *c = (gpib_controller_t){
+        .main = GPIB_C_CIDS, .srq = GPIB_C_CSNS, .sc = GPIB_C_SNAS,
+        .ifc = GPIB_C_SIIS, .ren = GPIB_C_SRIS
+    };
 }
 
 static void hold_main(gpib_controller_t *c, uint64_t now, uint32_t dur) {
@@ -478,94 +467,53 @@ void gpib_controller_step(gpib_controller_t *c, const gpib_c_in_t *in,
     }
     bool sc_active = (c->sc == GPIB_C_SACS);
 
-    /* Group: IFC driver. SIAS asserts immediately; the exit to SINS waits
-     * for the mandatory T8 hold (length of IFC false >= T8). */
-    switch (c->ifc) {
-    case GPIB_C_SIIS:
-        if (sc_active) {
-            if (in->sic) {
-                c->ifc = GPIB_C_SIAS;
-                c->ifc_start_us = in->now_us; /* AUD-21 wrap-safe */
-                c->ifc_dur_us = (uint64_t)in->t8_us;
-                c->ifc_deadline = in->now_us + (uint64_t)in->t8_us;
-                c->ifc_hold = true;
-            } else {
-                c->ifc = GPIB_C_SINS;
-            }
-        }
-        break;
-    case GPIB_C_SINS:
-        if (!sc_active) {
-            c->ifc = GPIB_C_SIIS;
-        } else if (in->sic) {
-            c->ifc = GPIB_C_SIAS;
-            c->ifc_start_us = in->now_us; /* AUD-21 wrap-safe */
-            c->ifc_dur_us = (uint64_t)in->t8_us;
-            c->ifc_deadline = in->now_us + (uint64_t)in->t8_us;
+    /* Fig. 14: SACS gates the two drivers independently of CIC. */
+    if (!sc_active) {
+        c->ifc = GPIB_C_SIIS;
+        c->ifc_hold = false;
+    } else if (c->ifc != GPIB_C_SIAS) {
+        c->ifc = in->sic ? GPIB_C_SIAS : GPIB_C_SINS;
+        if (in->sic) {
+            c->ifc_start_us = in->now_us;
+            c->ifc_dur_us = in->t8_us;
+            c->ifc_deadline = in->now_us + in->t8_us;
             c->ifc_hold = true;
         }
-        break;
-    case GPIB_C_SIAS:
-        if (!sc_active) {
-            c->ifc = GPIB_C_SIIS;
-            c->ifc_hold = false;
-        } else if (!in->sic &&
-                   (!c->ifc_hold ||
-                    (uint64_t)(in->now_us - c->ifc_start_us) >=
-                        c->ifc_dur_us)) {
-            c->ifc = GPIB_C_SINS; /* T8 honored */
-            c->ifc_hold = false;
-        }
-        break;
-    default:
-        break;
+    } else if (!in->sic && in->now_us - c->ifc_start_us >= c->ifc_dur_us) {
+        c->ifc = GPIB_C_SINS;
+        c->ifc_hold = false;
     }
     out->ifc_assert = (c->ifc == GPIB_C_SIAS);
 
-    /* Group: REN driver. Asserting REN from SRNS requires sre stable for
-     * T8 (length of REN false). SRIS collapses into SRNS on SACS ([P]
-     * one-step simplification of the direct SRIS -> SRAS arrow). */
-    switch (c->ren) {
-    case GPIB_C_SRIS:
-        if (sc_active) {
-            c->ren = GPIB_C_SRNS;
+    /* 2.12.3.17-19: SRIS counts residence since power-on or loss
+     * of SACS. SRNS instead needs one continuous sre interval. */
+    if (!sc_active) {
+        if (c->ren != GPIB_C_SRIS) {
+            c->ren_released_us = in->now_us;
+        }
+        c->ren = GPIB_C_SRIS;
+        c->ren_hold = false;
+    } else if (!in->sre) {
+        if (c->ren == GPIB_C_SRAS) {
+            c->ren_released_us = in->now_us;
+        }
+        c->ren = GPIB_C_SRNS;
+        c->ren_hold = false;
+    } else if (c->ren == GPIB_C_SRIS) {
+        if (in->now_us - c->ren_released_us >= in->t8_us) {
+            c->ren = GPIB_C_SRAS;
+        }
+    } else if (c->ren == GPIB_C_SRNS) {
+        if (!c->ren_hold) {
+            c->ren_t8_us = in->t8_us;
+            c->ren_deadline = in->now_us + in->t8_us;
+            c->ren_hold = true;
+        }
+        uint64_t start = c->ren_deadline - c->ren_t8_us;
+        if (in->now_us - start >= c->ren_t8_us) {
+            c->ren = GPIB_C_SRAS;
             c->ren_hold = false;
         }
-        break;
-    case GPIB_C_SRNS:
-        if (!sc_active) {
-            c->ren = GPIB_C_SRIS;
-            c->ren_hold = false;
-        } else if (in->sre) {
-            /* F14: the low-time budget is anchored to the actual wire
-             * edge (SRAS->SRNS stamped ren_released_us). AUD-21: the
-             * comparison is wrap-safe ((now - start) >= t8) -- an
-             * absolute deadline wraps at UINT64_MAX. */
-            if (!c->ren_hold) {
-                c->ren_t8_us = (uint64_t)in->t8_us;
-                c->ren_deadline =
-                    c->ren_released_us + (uint64_t)in->t8_us; /* info */
-                c->ren_hold = true;
-            }
-            if ((uint64_t)(in->now_us - c->ren_released_us) >=
-                c->ren_t8_us) {
-                c->ren = GPIB_C_SRAS;
-                c->ren_hold = false;
-            }
-        } else {
-            c->ren_hold = false;
-        }
-        break;
-    case GPIB_C_SRAS:
-        if (!sc_active) {
-            c->ren = GPIB_C_SRIS;
-        } else if (!in->sre) {
-            c->ren = GPIB_C_SRNS;
-            c->ren_released_us = in->now_us; /* the wire edge (F14) */
-        }
-        break;
-    default:
-        break;
     }
     out->ren_assert = (c->ren == GPIB_C_SRAS);
 
@@ -584,10 +532,17 @@ void gpib_controller_step(gpib_controller_t *c, const gpib_c_in_t *in,
         (uint64_t)(in->now_us - c->main_start_us) >= c->main_dur_us) {
         c->main_hold = false;
     }
-    bool ext_ifc = in->ifc && !out->ifc_assert; /* someone else's IFC */
+    /* One asynchronous exit applies to the whole main group. It
+     * outranks even an ATN release or timer expiry on this sample. */
+    if (in->ifc && !sc_active) {
+        out->lost_cic = c->main != GPIB_C_CIDS;
+        c->main = GPIB_C_CIDS;
+        c->main_hold = false;
+        return;
+    }
     switch (c->main) {
     case GPIB_C_CIDS:
-        if ((in->tct_received && in->tads) || out->ifc_assert) {
+        if ((!in->ifc && in->tct_received && in->tads) || out->ifc_assert) {
             c->main = GPIB_C_CADS;
             out->became_cic = true;
         }
@@ -595,96 +550,63 @@ void gpib_controller_step(gpib_controller_t *c, const gpib_c_in_t *in,
     case GPIB_C_CADS:
         if (!in->atn) {
             c->main = GPIB_C_CACS;
-        } else if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
         }
         break;
     case GPIB_C_CACS:
-        if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS; /* within t4 */
-            c->main_hold = false;
-            out->lost_cic = true;
-        } else if (in->send_tct && !in->tads) {
-            c->main = GPIB_C_CTRS; /* transfer control away */
+        if (in->send_tct && !in->tads) {
+            c->main = GPIB_C_CTRS;
         } else if (in->rpp && !in->sdys && !in->strs) {
             c->main = GPIB_C_CPWS;
             hold_main(c, in->now_us, in->t6_us);
         } else if (in->gts && !in->sdys && !in->strs) {
-            c->main = GPIB_C_CSBS; /* go to standby between bytes */
+            c->main = GPIB_C_CSBS;
         }
         break;
     case GPIB_C_CTRS:
-        if (!in->strs) { /* the TCT byte fully completed */
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
-        } else if (ext_ifc && !sc_active) {
+        if (!in->strs) {
             c->main = GPIB_C_CIDS;
             out->lost_cic = true;
         }
         break;
     case GPIB_C_CSBS:
         if (in->tcs && in->anrs) {
-            c->main = GPIB_C_CSHS; /* synchronous takeover */
+            c->main = GPIB_C_CSHS;
             hold_main(c, in->now_us, in->t10_us);
         } else if (in->tca) {
-            c->main = GPIB_C_CSWS; /* asynchronous takeover */
+            c->main = GPIB_C_CSWS;
             hold_main(c, in->now_us, in->t7_us);
-        } else if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
         }
         break;
     case GPIB_C_CSHS:
         if (!in->tcs) {
             c->main = GPIB_C_CSBS;
             c->main_hold = false;
-        } else if (!c->main_hold) { /* T10 elapsed */
+        } else if (!c->main_hold) {
             c->main = GPIB_C_CSWS;
             hold_main(c, in->now_us, in->t7_us);
-        } else if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            c->main_hold = false;
-            out->lost_cic = true;
         }
         break;
     case GPIB_C_CSWS:
-        if (!c->main_hold || in->tads) { /* T7 elapsed or addressed */
+        if (!c->main_hold || in->tads) {
             c->main = GPIB_C_CAWS;
             hold_main(c, in->now_us, in->t9_us);
-        } else if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
         }
         break;
     case GPIB_C_CAWS:
-        if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
-        } else if (in->rpp) {
+        if (in->rpp) {
             c->main = GPIB_C_CPWS;
             hold_main(c, in->now_us, in->t6_us);
-        } else if (!in->rpp && !c->main_hold) { /* T9 elapsed */
+        } else if (!c->main_hold) {
             c->main = GPIB_C_CACS;
         }
         break;
     case GPIB_C_CPWS:
-        if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
-        } else if (!c->main_hold) { /* T6 elapsed */
-            c->main = GPIB_C_CPPS;
-        } else if (!in->rpp) {
-            c->main = GPIB_C_CAWS;
-            c->main_hold = false;
-        }
-        break;
     case GPIB_C_CPPS:
-        if (ext_ifc && !sc_active) {
-            c->main = GPIB_C_CIDS;
-            out->lost_cic = true;
-        } else if (!in->rpp) {
+        if (!in->rpp) {
             c->main = GPIB_C_CAWS;
+            hold_main(c, in->now_us, in->t9_us);
+        } else if (!c->main_hold) {
+            c->main = GPIB_C_CPPS;
         }
         break;
     default:
@@ -710,52 +632,47 @@ void gpib_rl_init(gpib_rl_t *rl, bool lockout_capable) {
 
 void gpib_rl_step(gpib_rl_t *rl, const gpib_rl_in_t *in, gpib_rl_out_t *out) {
     gpib_rl_state_t from = rl->state;
-    /* F09: the MLA event must be OWN-address qualified. The listener
-     * selection (LADS, including the LE pair after MSA(own)) is the
-     * normative "this device was addressed" fact; a FOREIGN MLA byte
-     * must not push an unaddressed device into REMS/RWLS. */
+    /* The line adapter qualifies MLA for this device, including LE.
+     * RL2 has no local lockout and ties rtl false (Table 23). */
     bool mla = in->cmd_valid && in->cmd.cls == GPIB_CMD_MLA && in->lads;
-    bool llo = in->cmd_valid && in->cmd.cls == GPIB_CMD_LLO;
-    bool gtl = in->cmd_valid && in->cmd.cls == GPIB_CMD_GTL;
+    bool llo = in->cmd_valid && in->cmd.cls == GPIB_CMD_LLO &&
+               rl->lockout_capable;
+    bool gtl = in->cmd_valid && in->cmd.cls == GPIB_CMD_GTL && in->lads;
+    bool rtl = rl->lockout_capable && in->rtl;
 
-    switch (rl->state) {
-    case GPIB_RL_LOCS:
-        if (in->ren && !in->rtl && mla) {
-            rl->state = GPIB_RL_REMS;
-        } else if (in->ren && llo && rl->lockout_capable) {
-            rl->state = GPIB_RL_LWLS;
+    /* A sampled REN release clears lockout even if a command arrives
+     * on that same sample. Avoid a transient remote/lockout event. */
+    if (!in->ren) {
+        rl->state = GPIB_RL_LOCS;
+    } else {
+        switch (from) {
+        case GPIB_RL_LOCS:
+            if (mla && !rtl) {
+                rl->state = GPIB_RL_REMS;
+            } else if (llo) {
+                rl->state = GPIB_RL_LWLS;
+            }
+            break;
+        case GPIB_RL_LWLS:
+            if (mla) {
+                rl->state = GPIB_RL_RWLS;
+            }
+            break;
+        case GPIB_RL_REMS:
+            if (llo) {
+                rl->state = GPIB_RL_RWLS; /* LLO takes priority over rtl */
+            } else if (gtl || rtl) {
+                rl->state = GPIB_RL_LOCS;
+            }
+            break;
+        case GPIB_RL_RWLS:
+            if (gtl) {
+                rl->state = GPIB_RL_LWLS; /* GTL preserves lockout */
+            }
+            break;
+        default:
+            break;
         }
-        break;
-    case GPIB_RL_LWLS:
-        if (mla) {
-            rl->state = GPIB_RL_RWLS;
-        } else if (!in->ren) {
-            rl->state = GPIB_RL_LOCS; /* within t4 */
-        }
-        break;
-    case GPIB_RL_REMS:
-        if (llo && rl->lockout_capable) {
-            rl->state = GPIB_RL_RWLS;
-        } else if (!in->ren) {
-            rl->state = GPIB_RL_LOCS; /* within t4 */
-        } else if (gtl && in->lads) {
-            rl->state = GPIB_RL_LOCS;
-        } else if (in->rtl && !(in->cmd_valid &&
-                                in->cmd.cls == GPIB_CMD_LLO)) {
-            /* rtl is shadowed by a simultaneously accepted LLO. */
-            rl->state = GPIB_RL_LOCS;
-        }
-        break;
-    case GPIB_RL_RWLS:
-        if (!in->ren) {
-            rl->state = GPIB_RL_LOCS; /* within t4, lockout cleared */
-        } else if (gtl && in->lads) {
-            rl->state = GPIB_RL_LWLS; /* lockout PRESERVED by GTL */
-        }
-        /* rtl ignored under lockout */
-        break;
-    default:
-        break;
     }
     out->changed = (rl->state != from);
     out->entered = rl->state;
@@ -842,12 +759,12 @@ void gpib_pp_step(gpib_pp_t *pp, const gpib_pp_in_t *in, gpib_pp_out_t *out) {
         /* Group B (configure): PUCS -> PACS on PPC&&LADS&&ACDS;
          * PACS -> PUCS on PCG&&!PPC&&ACDS (any addressed/universal/
          * address byte ends the configure window). */
-        if (is_pcg) {
-            if (is_ppc && in->lads) {
-                pp->cfg = GPIB_PP_PACS;
-            } else {
-                pp->cfg = GPIB_PP_PUCS;
-            }
+        if (is_ppc && in->lads) {
+            pp->cfg = GPIB_PP_PACS;
+        } else if (is_pcg && !is_ppc) {
+            /* IFC can clear LADS while PACS survives. A repeated
+             * PPC in that situation is not an exit from PACS. */
+            pp->cfg = GPIB_PP_PUCS;
         }
 
         /* Group A (response) configure arcs: PPE arms only in PACS
@@ -865,7 +782,7 @@ void gpib_pp_step(gpib_pp_t *pp, const gpib_pp_in_t *in, gpib_pp_out_t *out) {
                 out->config_changed = true;
             }
         } else if (is_ppe && pp->cfg == GPIB_PP_PACS) {
-            /* PPE = 110S P1 P2 P3: save S and the PPR assignment
+            /* PPE = 110S P3 P2 P1: save S and the PPR assignment
              * (Table 26: PPR1..PPR8 by P1..P3). */
             pp->sense = (in->cmd.arg & 0x08u) != 0u;
             pp->dio_line = (uint8_t)(in->cmd.arg & 0x07u);

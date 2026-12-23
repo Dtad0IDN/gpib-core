@@ -24,9 +24,10 @@ int main(void) {
         cmds[i] = 0x14u; /* DCL x13 */
     }
     mock_lines_init(&port);
+    mock_lines_add_second(&port, 20);
     memset(&ip, 0, sizeof(ip));
     ip.system_controller = true;
-    ip.own_address.primary = 5;
+    ip.own_address = (gpib_address_t){ 5, 3, true };
     ip.port = &port.base;
     CHECK(gpib_init(&ctx, &ip) == GPIB_OK);
     CHECK(gpib_start(&ctx) == GPIB_OK);
@@ -40,17 +41,18 @@ int main(void) {
     CHECK(port.ins.n_cmdlog == 13); /* no truncation */
     gpib_result_ack(&ctx, b);
     gpib_result_ack(&ctx, t);
-    /* 11 listeners with MAX_LISTENERS=11: the prologue is
-     * MTA+UNL+11*MLA = 13 bytes; cmds buffer covers 2+11 = 13. */
+    /* Full capacity: 2 controller bytes + UNL + 11 address pairs.
+     * Two primary-only probes observe the first and last destinations. */
     {
         gpib_address_t listeners[11];
         gpib_request_t r;
         for (int i = 0; i < 11; i++) {
             listeners[i].primary = (uint8_t)(i == 0 ? 6 : (10 + i));
-            listeners[i].secondary = 0;
-            listeners[i].secondary_present = false;
+            listeners[i].secondary = (uint8_t)i;
+            listeners[i].secondary_present = true;
         }
         memset(&r, 0, sizeof(r));
+        port.ins.n_cmdlog = 0;
         r.kind = GPIB_REQ_WRITE_MANY;
         r.listeners = listeners;
         r.listener_count = 11;
@@ -61,14 +63,21 @@ int main(void) {
         while (gpib_result_peek(&ctx, t, &res) != GPIB_OK && guard++ < 30000) {
             gpib_process(&ctx);
         }
-        printf("wm guard=%d reason=%d cmdlog=%u rx=%u submit_ok`n", guard,
+        printf("wm guard=%d reason=%d cmdlog=%u rx=%u submit_ok\n", guard,
             (int)res.reason, (unsigned)port.ins.n_cmdlog,
             (unsigned)port.ins.rxlen);
         CHECK(guard < 30000);
         CHECK(res.reason == GPIB_TERM_COMPLETED);
-        /* Instrument 6 heard the data; the command log grew by the
-         * full prologue (MTA, UNL, 11 MLAs) + prior 13 DCLs. */
-        CHECK(port.ins.rxlen == 4);
+        REQUIRE(port.ins.n_cmdlog == 25);
+        CHECK(port.ins.cmdlog[0].raw == 0x45 && port.ins.cmdlog[1].raw == 0x63);
+        CHECK(port.ins.cmdlog[2].raw == 0x3f);
+        for (size_t i = 0; i < 11; ++i) {
+            CHECK(port.ins.cmdlog[3 + 2 * i].raw == 0x20 + listeners[i].primary);
+            CHECK(port.ins.cmdlog[4 + 2 * i].raw == 0x60 + listeners[i].secondary);
+        }
+        CHECK(port.ins.rxlen == 4 && !memcmp(port.ins.rx, cmds, 4));
+        CHECK(port.ins2.rxlen == 4 && !memcmp(port.ins2.rx, cmds, 4));
+        CHECK(port.own_bus.conflicts == 0);
         gpib_result_ack(&ctx, b);
         gpib_result_ack(&ctx, t);
     }

@@ -1,241 +1,160 @@
-#include <string.h>
-
 #include "gpib/gpib_proto.h"
 #include "test_util.h"
 
-/* Independent S2 oracle (simulation_plan: the checker derives from the
- * NORM, not from the code under test). The reference below is a
- * mechanical transcription of the SH/AH transition TABLES from
- * docs/norms/IEEE_488_1_1987_SH_AH_Commands.md - a separate data
- * representation, deliberately not the production switch/case.
- *
- * Oracle inputs are encoded as a bitmask; the table lists
- * (state, mask, next) with 'x' don't-cares resolved by listing every
- * combination of the don't-care bits. The exhaustive driver walks ALL
- * input combinations for every state and compares oracle vs production. */
+/* IEEE 488.1-1987, Figures 3/4. Enumerate snapshots, including conflicting
+ * inputs for the project's tie-breaking policy. Not every snapshot is a
+ * reachable bus history. Ordered rows: first match, otherwise hold.
+ * IDs correspond to docs/IEEE488_SH_AH_RU.md. */
 
-/* --- SH oracle -------------------------------------------------------- */
-/* SH input bits: bit1=src_active, bit2=nba, bit3=rfd, bit4=t1_ok,
- * bit5=dac, bit6=loses_role. NOTE (T05): there is no pon BIT -- power-on
- * is gpib_sh_init()/gpib_ah_init(), checked separately in the suite:
- * pon states are SIDS/AIDS per the extract. */
-#define S_ACT 0x02u
-#define S_NBA 0x04u
-#define S_RFD 0x08u
-#define S_T1 0x10u
-#define S_DAC 0x20u
-#define S_LOS 0x40u
+typedef struct {
+    unsigned from, to;
+    bool enabled;
+} arc_t;
 
-static gpib_sh_state_t sh_oracle_step(gpib_sh_state_t st, uint8_t in,
-    bool *role_lost) {
-    *role_lost = false;
-    /* src_active and loses are complementary: the role is either intact
-     * (S_ACT without the explicit role-loss bit) or lost (S_LOS or no
-     * active role). S_LOS && S_ACT is the contradictory corner of the
-     * enumeration; the loses reading wins, matching the production
-     * predicate (atn&&!cacs || !atn&&!tacs&&!spas). */
-    bool active = (in & S_ACT) != 0u && (in & S_LOS) == 0u;
-    bool loses = !active;
-    if (st == GPIB_SH_SIDS) {
-        if (active) {
-            return GPIB_SH_SGNS;
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static unsigned next_state(const arc_t *rows, size_t count, unsigned state,
+                           unsigned *hits) {
+    for (size_t j = 0; j < count; ++j) {
+        if (rows[j].from == state && rows[j].enabled) {
+            hits[j]++;
+            return rows[j].to;
         }
-        return st;
     }
-    switch (st) {
-    case GPIB_SH_SGNS:
-        if (loses) { *role_lost = true; return GPIB_SH_SIDS; }
-        if (in & S_NBA) { return GPIB_SH_SDYS; }
-        return st;
-    case GPIB_SH_SDYS:
-        if (loses) { *role_lost = true; return GPIB_SH_SIDS; }
-        if ((in & (S_RFD | S_T1)) == (S_RFD | S_T1)) {
-            return GPIB_SH_STRS;
-        }
-        return st;
-    case GPIB_SH_STRS:
-        if (loses) { *role_lost = true; return GPIB_SH_SIWS; }
-        if (in & S_DAC) { return GPIB_SH_SWNS; }
-        return st;
-    case GPIB_SH_SWNS:
-        if (loses) { *role_lost = true; return GPIB_SH_SIWS; }
-        if (!(in & S_NBA)) { return GPIB_SH_SGNS; }
-        return st;
-    case GPIB_SH_SIWS:
-        if (active) { return GPIB_SH_SWNS; }
-        if (!(in & S_NBA)) { return GPIB_SH_SIDS; }
-        return st;
-    default:
-        return st;
-    }
+    return state;
 }
-
-/* --- AH oracle -------------------------------------------------------- */
-
-/* AH inputs: bit0=atn, bit1=dav, bit2=rdy, bit3=lads_or_lacs,
- * bit5=t3_elapsed. AH_NOT_ADDRESSED is DERIVED: !atn && !lads && !lacs
- * (the extract's predicate), not an independent input bit. */
-#define A_ATN 0x01u
-#define A_DAV 0x02u
-#define A_RDY 0x04u
-#define A_LDS 0x08u
-
-static gpib_ah_state_t ah_oracle_step(gpib_ah_state_t st, uint8_t in) {
-    bool atn = (in & A_ATN) != 0u;
-    bool dav = (in & A_DAV) != 0u;
-    bool rdy = (in & A_RDY) != 0u;
-    bool lds = (in & A_LDS) != 0u;
-    bool nad = !atn && !lds; /* AH_NOT_ADDRESSED predicate (extract 3) */
-    switch (st) {
-    case GPIB_AH_AIDS:
-        if (atn || lds) { return GPIB_AH_ANRS; }
-        return st;
-    case GPIB_AH_ANRS:
-        if (nad) { return GPIB_AH_AIDS; }
-        if ((atn && !dav) || rdy) { return GPIB_AH_ACRS; }
-        return st;
-    case GPIB_AH_ACRS:
-        if (nad) { return GPIB_AH_AIDS; }
-        if (dav) { return GPIB_AH_ACDS; }
-        if (!atn && !rdy) { return GPIB_AH_ANRS; }
-        return st;
-    case GPIB_AH_ACDS:
-        if (nad) { return GPIB_AH_AIDS; }
-        if ((atn && in & 0x20u /* t3 elapsed */) ||
-            (!atn && !rdy)) { return GPIB_AH_AWNS; }
-        return st;
-    case GPIB_AH_AWNS:
-        if (nad) { return GPIB_AH_AIDS; }
-        if (!dav) { return GPIB_AH_ANRS; }
-        return st;
-    default:
-        return st;
-    }
-}
-
-/* --- Cross-check: exhaustive input enumeration ------------------------- */
 
 static void sh_cross_check(void) {
-    for (int state = 0; state <= 5; state++) {
-        for (unsigned in = 0; in < 128u; in++) {
-            gpib_sh_t prod;
-            gpib_sh_out_t pout;
-            gpib_sh_in_t pin;
-            bool oracle_lost = false;
-            gpib_sh_state_t want =
-                sh_oracle_step((gpib_sh_state_t)state, (uint8_t)in,
-                    &oracle_lost);
-            memset(&prod, 0, sizeof(prod));
-            prod.state = (gpib_sh_state_t)state;
-            prod.require_dac_low = false; /* oracle checks the base table */
-            if (state == (int)GPIB_SH_SDYS) {
-                /* Forced state has no SGNS->SDYS history; set the settle
-                 * window explicitly: elapsed iff the S_T1 bit is set. */
-                prod.t1_start_us = 1000u; /* R17-03: wrap-safe T1 form */
-            prod.t1_deadline_us = (in & S_T1) ? 0u : 4000u;
+    /* Table 3. This implementation releases DAV in SWNS. */
+    static const struct { bool dav, change; } levels[] = {
+        [GPIB_SH_SIDS] = { false, true },
+        [GPIB_SH_SGNS] = { false, true },
+        [GPIB_SH_SDYS] = { false, false },
+        [GPIB_SH_STRS] = { true, false },
+        [GPIB_SH_SWNS] = { false, true },
+        [GPIB_SH_SIWS] = { false, true }
+    };
+    unsigned hits[11] = {0};
+    for (unsigned m = 0; m < 1024u; ++m) {
+        gpib_sh_in_t i = {
+            .atn = (m & 1u) != 0, .tacs = (m & 2u) != 0,
+            .spas = (m & 4u) != 0, .cacs = (m & 8u) != 0,
+            .ctrs = (m & 16u) != 0, .nba = (m & 32u) != 0,
+            .rfd = (m & 64u) != 0, .dac = (m & 128u) != 0,
+            .t1_us = 2, .now_us = (m & 256u) ? 102 : 101
+        };
+        bool strict = (m & 512u) != 0;
+        bool active = i.tacs || i.spas || i.cacs;
+        bool lost = i.atn ? !(i.cacs || i.ctrs) : !(i.tacs || i.spas);
+        bool ready = i.rfd && (m & 256u) && !(strict && i.dac);
+        const arc_t rows[] = {
+            {GPIB_SH_SIDS, GPIB_SH_SGNS, active},          /* S1 */
+            {GPIB_SH_SGNS, GPIB_SH_SIDS, lost},            /* S2 */
+            {GPIB_SH_SGNS, GPIB_SH_SDYS, i.nba},           /* S3 */
+            {GPIB_SH_SDYS, GPIB_SH_SIDS, lost},            /* S4 */
+            {GPIB_SH_SDYS, GPIB_SH_STRS, ready},           /* S5 */
+            {GPIB_SH_STRS, GPIB_SH_SIWS, lost},            /* S6 */
+            {GPIB_SH_STRS, GPIB_SH_SWNS, i.dac},           /* S7 */
+            {GPIB_SH_SWNS, GPIB_SH_SIWS, lost},            /* S8 */
+            {GPIB_SH_SWNS, GPIB_SH_SGNS, !i.nba},          /* S9 */
+            {GPIB_SH_SIWS, GPIB_SH_SWNS, active},          /* S10 */
+            {GPIB_SH_SIWS, GPIB_SH_SIDS, !i.nba}           /* S11 */
+        };
+        _Static_assert(COUNT(rows) == COUNT(hits), "SH rows");
+        for (unsigned st = 0; st < COUNT(levels); ++st) {
+            gpib_sh_t sh;
+            gpib_sh_out_t out = {0};
+            gpib_sh_init(&sh);
+            sh.state = (gpib_sh_state_t)st;
+            sh.require_dac_low = strict;
+            sh.t1_start_us = 100;
+            sh.t1_deadline_us = 2;
+            unsigned want = next_state(rows, COUNT(rows), st, hits);
+            unsigned before = g_failures;
+            gpib_sh_step(&sh, &i, &out);
+            CHECK(sh.state == want);
+            CHECK(out.dav_requested == levels[want].dav);
+            CHECK(out.may_change_byte == levels[want].change);
+            CHECK(out.byte_accepted == (st == GPIB_SH_STRS && want == GPIB_SH_SWNS));
+            CHECK(out.role_lost == (lost && st != GPIB_SH_SIDS && st != GPIB_SH_SIWS));
+            CHECK(sh.in_flight == (st == GPIB_SH_STRS && want == GPIB_SH_SIWS));
+            if (before != g_failures) {
+                fprintf(stderr, "SH state=%u mask=0x%03x want=%u got=%d\n",
+                        st, m, want, (int)sh.state);
             }
-            memset(&pin, 0, sizeof(pin));
-            /* Faithful mapping: the S_LOS bit means "role lost", which in
-             * the production predicate is atn&&!cacs || !atn&&!tacs&&!spas;
-             * S_ACT is src_active. S_LOS forces the losing branch, S_ACT
-             * supplies the active role in the non-losing branch. */
-            if (in & S_LOS) {
-                pin.atn = true;  /* atn && !cacs -> loses */
-                pin.cacs = false;
-            } else {
-                pin.atn = false;
-                pin.tacs = (in & S_ACT) != 0u; /* !atn -> !tacs loses */
-            }
-            pin.nba = (in & S_NBA) != 0u;
-            pin.rfd = (in & S_RFD) != 0u;
-            pin.dac = (in & S_DAC) != 0u;
-            pin.t1_us = (in & S_T1) ? 0u : 1000u; /* 0 = elapsed */
-            pin.now_us = 2000u;
-            gpib_sh_step(&prod, &pin, &pout);
-            if (prod.state != want) {
-                fprintf(stderr,
-                    "SH mismatch state=%d in=0x%02x prod=%d oracle=%d\n",
-                    state, in, (int)prod.state, (int)want);
-            }
-            CHECK(prod.state == want);
-            CHECK(pout.role_lost == oracle_lost);
-            /* T02 (audit M1 survived): the OUTPUT FUNCTION too. DAV is
-             * asserted exactly in STRS (488.1 2.3.3: SDYS waits, STRS
-             * drives DAV, SWNS held until DAC, SGNS sources). */
-            CHECK(pout.dav_requested ==
-                  (prod.state == GPIB_SH_STRS));
-            /* byte_accepted fires exactly on the STRS->SWNS transition
-             * (the acceptor released DAC while we held DAV). */
-            CHECK(pout.byte_accepted ==
-                  (state == (int)GPIB_SH_STRS &&
-                   prod.state == GPIB_SH_SWNS));
         }
+    }
+    for (size_t j = 0; j < COUNT(hits); ++j) {
+        CHECK(hits[j] > 0);
     }
 }
 
 static void ah_cross_check(void) {
-    for (int state = 0; state <= 4; state++) {
-        for (unsigned in = 0; in < 64u; in++) {
-            gpib_ah_t prod;
-            gpib_ah_out_t pout;
-            gpib_ah_in_t pin;
-            gpib_ah_state_t want =
-                ah_oracle_step((gpib_ah_state_t)state,
-                    (uint8_t)(in | ((in & 0x20u) << 0) /* t3 bit5 */));
-            memset(&prod, 0, sizeof(prod));
-            prod.state = (gpib_ah_state_t)state;
-            if (state == (int)GPIB_AH_ACDS) {
-                /* Forced state has no ACRS->ACDS history; the T3 window
-                 * is elapsed iff bit5 is set (see the oracle encoding).
-                 * R17-04: wrap-safe T3 form (start + duration). */
-                prod.t3_start_us = 1000u;
-                prod.t3_deadline_us = (in & 0x20u) ? 0u : 4000u;
+    /* Table 6. True means released for both negative-logic lines. */
+    static const struct { bool rfd, dac; } levels[] = {
+        [GPIB_AH_AIDS] = { true, true },
+        [GPIB_AH_ANRS] = { false, false },
+        [GPIB_AH_ACRS] = { true, false },
+        [GPIB_AH_ACDS] = { false, false },
+        [GPIB_AH_AWNS] = { false, true }
+    };
+    unsigned hits[10] = {0};
+    for (unsigned m = 0; m < 128u; ++m) {
+        gpib_ah_in_t i = {
+            .atn = (m & 1u) != 0, .lads = (m & 2u) != 0,
+            .lacs = (m & 4u) != 0, .tcs = (m & 8u) != 0,
+            .rdy = (m & 16u) != 0, .dav = (m & 32u) != 0,
+            .t3_us = 3, .now_us = (m & 64u) ? 103 : 102
+        };
+        bool selected = i.atn || i.lads || i.lacs;
+        bool ready = !i.tcs && (i.rdy || (i.atn && !i.dav));
+        bool accepted = i.atn ? (m & 64u) != 0 : !i.rdy;
+        const arc_t rows[] = {
+            {GPIB_AH_AIDS, GPIB_AH_ANRS, selected},        /* A1 */
+            {GPIB_AH_ANRS, GPIB_AH_AIDS, !selected},       /* A2 */
+            {GPIB_AH_ANRS, GPIB_AH_ACRS, ready},           /* A3 */
+            {GPIB_AH_ACRS, GPIB_AH_AIDS, !selected},       /* A4 */
+            {GPIB_AH_ACRS, GPIB_AH_ACDS, i.dav},           /* A5 */
+            {GPIB_AH_ACRS, GPIB_AH_ANRS, !i.atn && !i.rdy},/* A6 */
+            {GPIB_AH_ACDS, GPIB_AH_AIDS, !selected},       /* A7 */
+            {GPIB_AH_ACDS, GPIB_AH_AWNS, accepted},        /* A8 */
+            {GPIB_AH_AWNS, GPIB_AH_AIDS, !selected},       /* A9 */
+            {GPIB_AH_AWNS, GPIB_AH_ANRS, !i.dav}           /* A10 */
+        };
+        _Static_assert(COUNT(rows) == COUNT(hits), "AH rows");
+        for (unsigned st = 0; st < COUNT(levels); ++st) {
+            gpib_ah_t ah;
+            gpib_ah_out_t out = {0};
+            gpib_ah_init(&ah);
+            ah.state = (gpib_ah_state_t)st;
+            ah.t3_start_us = 100;
+            ah.t3_deadline_us = 3;
+            unsigned want = next_state(rows, COUNT(rows), st, hits);
+            unsigned before = g_failures;
+            gpib_ah_step(&ah, &i, &out);
+            CHECK(ah.state == want);
+            CHECK(out.rfd_true == levels[want].rfd);
+            CHECK(out.dac_true == levels[want].dac);
+            CHECK(out.byte_valid == (st == GPIB_AH_ACRS && want == GPIB_AH_ACDS));
+            CHECK(out.accepted_event == (st == GPIB_AH_ACDS && want == GPIB_AH_AWNS));
+            if (before != g_failures) {
+                fprintf(stderr, "AH state=%u mask=0x%02x want=%u got=%d\n",
+                        st, m, want, (int)ah.state);
             }
-            memset(&pin, 0, sizeof(pin));
-            pin.atn = (in & A_ATN) != 0u;
-            pin.dav = (in & A_DAV) != 0u;
-            pin.rdy = (in & A_RDY) != 0u;
-            pin.lads = (in & A_LDS) != 0u;
-            pin.lacs = pin.lads;
-            pin.now_us = 2000u;
-            pin.t3_us = 1u; /* t3 elapsed when bit5 set in the oracle input */
-            gpib_ah_step(&prod, &pin, &pout);
-            if (prod.state != want) {
-                fprintf(stderr,
-                    "AH mismatch state=%d in=0x%02x prod=%d oracle=%d\n",
-                    state, in, (int)prod.state, (int)want);
-            }
-            CHECK(prod.state == want);
-            /* T05: the OUTPUT function is part of the norm (Fig 4):
-             * NRFD released (rfd_true) in AIDS/ACRS; NDAC released
-             * (dac_true) in AIDS/AWNS; byte_valid on ENTERING ACDS;
-             * accepted_event on ENTERING AWNS (the accept pulse). */
-            CHECK(pout.rfd_true ==
-                  (prod.state == GPIB_AH_AIDS || prod.state == GPIB_AH_ACRS));
-            CHECK(pout.dac_true ==
-                  (prod.state == GPIB_AH_AIDS || prod.state == GPIB_AH_AWNS));
-            CHECK(pout.byte_valid ==
-                  (state == (int)GPIB_AH_ACRS &&
-                   prod.state == GPIB_AH_ACDS));
-            CHECK(pout.accepted_event ==
-                  (state == (int)GPIB_AH_ACDS &&
-                   prod.state == GPIB_AH_AWNS));
         }
+    }
+    for (size_t j = 0; j < COUNT(hits); ++j) {
+        CHECK(hits[j] > 0);
     }
 }
 
-/* T05: power-on states (pon is the init path, not a step input). */
-static void pon_states(void) {
+void suite_s2oracle(void) {
     gpib_sh_t sh;
     gpib_ah_t ah;
     gpib_sh_init(&sh);
     gpib_ah_init(&ah);
     CHECK(sh.state == GPIB_SH_SIDS);
     CHECK(ah.state == GPIB_AH_AIDS);
-}
-
-void suite_s2oracle(void) {
-    pon_states();
     sh_cross_check();
     ah_cross_check();
 }

@@ -209,8 +209,7 @@ static void txn_06(void) {
     CHECK(gpib_result_ack(&ctx, ba) == GPIB_OK); /* frees slot 0 */
     /* D reuses the freed LOW slot; its SUBMIT order is last. */
     CHECK(gpib_submit_block(&ctx, t, blk[3], 8, &bd) == GPIB_OK);
-    CHECK(ctx.block[bd.slot].txn_slot == ba.slot); /* D indeed took the
-                                                    * recycled low slot */
+    CHECK(bd.slot == ba.slot); /* D took the recycled low block slot. */
     guard = 0;
     while (gpib_result_peek(&ctx, t, &res) != GPIB_OK && guard++ < 20000) {
         CHECK(gpib_process(&ctx) == GPIB_OK);
@@ -303,6 +302,59 @@ static void txn_07(void) {
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
 }
 
+/* TXN-08: transaction slot priority survives independent ACKs. Within
+ * that transaction, FIFO must also survive a uint32_t sequence wrap. */
+static void txn_08(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_port_t m;
+    gpib_init_params_t p;
+    gpib_request_t r = make_write(6);
+    gpib_handle_t old, hold, tb, bb, tc, bc, bd;
+    gpib_result_t result;
+    static const uint8_t bytes[] = "ABCD";
+
+    init_params_fill(&p, 5);
+    mock_init(&m);
+    p.port = &m.base;
+    REQUIRE(gpib_init(&ctx, &p) == GPIB_OK);
+    REQUIRE(gpib_start(&ctx) == GPIB_OK);
+    r.tx_len = 1;
+    r.tx_data = &bytes[0];
+    REQUIRE(gpib_submit(&ctx, &r, &old, &hold) == GPIB_OK);
+    REQUIRE(gpib_request_cancel(&ctx, old) == GPIB_OK);
+    REQUIRE(gpib_result_ack(&ctx, hold) == GPIB_OK);
+    r.tx_data = &bytes[1];
+    REQUIRE(gpib_submit(&ctx, &r, &tb, &bb) == GPIB_OK);
+    REQUIRE(gpib_result_ack(&ctx, old) == GPIB_OK);
+    r.tx_data = &bytes[2];
+    REQUIRE(gpib_submit(&ctx, &r, &tc, &bc) == GPIB_OK);
+    REQUIRE(tc.slot < tb.slot && bc.slot > bb.slot);
+
+    /* B occupies the first block slot. C and D straddle the wrap. */
+    ctx.block[bc.slot].queued.txn_seq = UINT32_MAX;
+    ctx.txn[tc.slot].next_block_seq = 0;
+    REQUIRE(gpib_submit_block(&ctx, tc, &bytes[3], 1, &bd) == GPIB_OK);
+    REQUIRE(ctx.block[bd.slot].queued.txn_seq == 0);
+
+    for (int i = 0; i < 32; i++) {
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+        if (gpib_result_peek(&ctx, tb, &result) == GPIB_OK &&
+            gpib_result_peek(&ctx, tc, &result) == GPIB_OK) {
+            break;
+        }
+    }
+    REQUIRE(m.journal_len == 3);
+    CHECK(memcmp(m.journal, "CDB", 3) == 0);
+    CHECK(gpib_result_ack(&ctx, bb) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, bc) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, bd) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, tb) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, tc) == GPIB_OK);
+    CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
+    CHECK(gpib_process(&ctx) == GPIB_OK);
+    CHECK(gpib_deinit(&ctx) == GPIB_OK);
+}
+
 void suite_txn(void) {
     txn_01();
     txn_02();
@@ -311,4 +363,5 @@ void suite_txn(void) {
     txn_05();
     txn_06();
     txn_07();
+    txn_08();
 }

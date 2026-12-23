@@ -2,12 +2,13 @@
 
 #include "gpib/gpib.h"
 #include "gpib/gpib_port.h"
+#include "mock_lines.h"
 #include "gpib/gpib_storage.h"
 #include "test_util.h"
 
 /* Semantic address API tests (REQ-078/079). TE/LE is now IMPLEMENTED:
- * secondary addresses 0..31 are accepted; the SAD encoding space is
- * 0x60|n, n=0..31. Values > 31 are rejected. Absence is still expressed
+ * secondary addresses 0..30 are accepted; the SAD encoding space is
+ * 0x60|n, n=0..30. Values > 30 are rejected. Absence is still expressed
  * ONLY via secondary_present == false. */
 
 static const uint8_t s_payload[4] = { 1, 2, 3, 4 };
@@ -29,7 +30,7 @@ static gpib_request_t make_write(const gpib_address_t *a) {
 }
 
 /* ADDR-01: both address forms are representable; primary-only AND
- * secondary (0..31) are both ACCEPTED now (TE/LE implemented). */
+ * secondary (0..30) are both ACCEPTED now (TE/LE implemented). */
 static void addr_01(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     gpib_init_params_t p;
@@ -96,7 +97,7 @@ static void addr_03(void) {
     CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
 }
 
-/* ADDR-04: secondary > 31 is out of the SAD encoding space and is
+/* ADDR-04: secondary > 30 is outside the address range and is
  * still rejected BEFORE any side effect. */
 static void addr_04(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
@@ -117,8 +118,8 @@ static void addr_04(void) {
     CHECK(after.lifecycle == GPIB_LC_RUNNING);
 }
 
-/* ADDR-05: write_many with secondary in 0..31 is accepted; with
- * secondary > 31 the whole list is rejected before any addressing. */
+/* ADDR-05: write_many with secondary in 0..30 is accepted; with
+ * secondary > 30 the whole list is rejected before any addressing. */
 static void addr_05(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     gpib_init_params_t p;
@@ -141,7 +142,7 @@ static void addr_05(void) {
     CHECK(gpib_request_cancel(&ctx, t) == GPIB_OK);
     CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
     CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
-    /* Invalid: secondary > 32 */
+    /* Invalid: secondary 32 */
     CHECK(gpib_query_status(&ctx, &before) == GPIB_OK);
     gpib_address_t bad[2] = { { 5, 0, false }, { 6, 32, true } };
     r.listeners = bad;
@@ -151,8 +152,8 @@ static void addr_05(void) {
     CHECK(after.open_transactions == before.open_transactions);
 }
 
-/* ADDR-06: own-address configuration accepts secondary 0..31, rejects
- * > 31 without changing the active config. */
+/* ADDR-06: own-address configuration accepts secondary 0..30, rejects
+ * > 30 without changing the active config. */
 static void addr_06(void) {
     GPIB_CONTEXT_STORAGE_DEFINE(ctx);
     gpib_init_params_t p;
@@ -193,6 +194,10 @@ static void addr_07(void) {
     gpib_handle_t t = { 0, 0, 0, 0, 0 };
     gpib_handle_t b = { 0, 0, 0, 0, 0 };
     init_params_fill(&p, 5);
+    mock_line_port_t lines;
+    mock_lines_init(&lines);
+    p.port = &lines.base;
+    p.system_controller = true;
     CHECK(gpib_init(&ctx, &p) == GPIB_OK);
     CHECK(gpib_start(&ctx) == GPIB_OK);
 

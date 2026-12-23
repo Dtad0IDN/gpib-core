@@ -55,7 +55,7 @@ ENTRY into DCAS, not to repeated polling.
 
 Subsets: DC0 none; DC1 DCL+SDC (requires L/LE); DC2 DCL only (AH1).
 
-## 3. DT — Device Trigger (§ 3.11; Fig. 13; Tables 31-33, pp. 43-44)
+## 3. DT — Device Trigger (§ 2.11; Fig. 13; Tables 31-33, pp. 43-44)
 
     DTIS — GET && LADS && ACDS — DTAS
     DTAS — !GET || !LADS || !ACDS — DTIS

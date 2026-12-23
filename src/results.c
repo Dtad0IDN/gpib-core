@@ -31,7 +31,13 @@ gpib_status_t gpib_result_peek(gpib_context_t *ctx, gpib_handle_t handle,
         if (ctx->block[s].state != BLOCK_RESULT_READY) {
             return GPIB_NO_RESULT;
         }
-        *out = ctx->block[s].result;
+        const gpib_block_record_t *b = &ctx->block[s];
+        out->status = (gpib_status_t)b->result.status;
+        out->reason = (gpib_term_reason_t)b->result.reason;
+        out->end_cause = (gpib_end_cause_t)b->result.end_cause;
+        out->bytes_confirmed = b->result.bytes_confirmed;
+        out->stb = b->internal_payload;
+        out->last_byte_uncertain = b->result.last_byte_uncertain;
         return GPIB_OK;
     }
     if (handle.kind == (uint8_t)GPIB_HANDLE_TXN) {

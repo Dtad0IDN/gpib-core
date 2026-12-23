@@ -244,10 +244,60 @@ static void sp_05_reset(void) {
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
 }
 
+/* A transaction ACK frees the union while the old block still owns
+ * its byte. Reuse that transaction for commands and a canceled PPOLL. */
+static void sp_06_union_lifetime(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_line_port_t port;
+    gpib_handle_t first, held, t, b;
+    gpib_result_t res;
+    const uint8_t *view = NULL;
+    size_t len = 0;
+    uint8_t cmd[] = { GPIB_UNL_BYTE };
+    start_line(&ctx, &port);
+    mock_lines_set_stb(&port, 0x25, false);
+    REQUIRE(gpib_serial_poll(&ctx, 6, &first, &held) == GPIB_OK);
+    for (int i = 0; i < 20000; i++) {
+        if (gpib_result_peek(&ctx, first, &res) == GPIB_OK) {
+            break;
+        }
+        REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    }
+    REQUIRE(gpib_result_peek(&ctx, first, &res) == GPIB_OK);
+    CHECK(res.reason == GPIB_TERM_COMPLETED && res.stb == 0x25u);
+    REQUIRE(gpib_result_ack(&ctx, first) == GPIB_OK);
+
+    REQUIRE(gpib_send_commands(&ctx, cmd, sizeof(cmd), &t, &b) == GPIB_OK);
+    REQUIRE(t.slot == first.slot && t.generation != first.generation);
+    cmd[0] = 0;
+    CHECK(ctx.txn[t.slot].cmd.bytes[0] == GPIB_UNL_BYTE);
+    CHECK(gpib_result_peek(&ctx, t, &res) == GPIB_NO_RESULT);
+    REQUIRE(gpib_request_cancel(&ctx, t) == GPIB_OK);
+    REQUIRE(gpib_result_peek(&ctx, t, &res) == GPIB_OK);
+    CHECK(res.reason == GPIB_TERM_CANCELED && res.stb == 0);
+    REQUIRE(gpib_result_ack(&ctx, b) == GPIB_OK);
+    REQUIRE(gpib_result_ack(&ctx, t) == GPIB_OK);
+
+    REQUIRE(gpib_parallel_poll(&ctx, &t, &b) == GPIB_OK);
+    REQUIRE(t.slot == first.slot);
+    REQUIRE(gpib_request_cancel(&ctx, t) == GPIB_OK);
+    REQUIRE(gpib_result_peek(&ctx, t, &res) == GPIB_OK);
+    CHECK(res.reason == GPIB_TERM_CANCELED && res.stb == 0);
+    REQUIRE(gpib_result_view(&ctx, held, &view, &len) == GPIB_OK);
+    CHECK(len == 1 && view != NULL && view[0] == 0x25u);
+    CHECK(gpib_result_ack(&ctx, held) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, b) == GPIB_OK);
+    CHECK(gpib_result_ack(&ctx, t) == GPIB_OK);
+    CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
+    CHECK(gpib_process(&ctx) == GPIB_OK);
+    CHECK(gpib_deinit(&ctx) == GPIB_OK);
+}
+
 void suite_spoll(void) {
     sp_01_full_cycle();
     sp_02_no_request();
     sp_03_allspoll();
     sp_04_findrqs();
     sp_05_reset();
+    sp_06_union_lifetime();
 }

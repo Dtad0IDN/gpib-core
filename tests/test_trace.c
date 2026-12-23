@@ -75,12 +75,13 @@ static void trc_02_wrap_policy(void) {
     mock_port_t m;
     gpib_trace_event_t ev[GPIB_CFG_TRACE_EVENTS];
     gpib_trace_info_t info;
+    gpib_handle_t t = { 0, 0, 0, 0, 0 };
     size_t n = 0;
     start_mock(&ctx, &m);
     m.bytes_per_transfer = 8;
     for (int i = 0; i < 9; i++) { /* ~7 events per cycle > ring capacity */
+        m.now_us = (UINT64_C(1) << 40) + (uint64_t)i;
         gpib_request_t r = make_write(8);
-        gpib_handle_t t = { 0, 0, 0, 0, 0 };
         gpib_handle_t b = { 0, 0, 0, 0, 0 };
         CHECK(gpib_submit(&ctx, &r, &t, &b) == GPIB_OK);
         CHECK(gpib_process(&ctx) == GPIB_OK);
@@ -92,9 +93,14 @@ static void trc_02_wrap_policy(void) {
     CHECK(info.dropped > 0);
     CHECK(gpib_trace_dump(&ctx, ev, GPIB_CFG_TRACE_EVENTS, &n) == GPIB_OK);
     CHECK(n == GPIB_CFG_TRACE_EVENTS);
+    REQUIRE(n > 0);
     /* The very first events are gone; the newest record is the last txn ACK. */
     CHECK(ev[0].kind != (uint16_t)GPIB_TRC_INIT);
     CHECK(ev[n - 1].kind == (uint16_t)GPIB_TRC_ACK_TXN);
+    CHECK(ev[n - 1].ts_us == m.now_us);
+    CHECK(ev[n - 1].a == t.slot);
+    CHECK(ev[n - 1].b == (uint16_t)(t.generation + 1u));
+    CHECK(ev[n - 1].c == 0u);
     CHECK(gpib_request_shutdown(&ctx) == GPIB_OK);
     CHECK(gpib_process(&ctx) == GPIB_OK);
     CHECK(gpib_deinit(&ctx) == GPIB_OK);
