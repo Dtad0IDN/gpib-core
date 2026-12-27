@@ -326,6 +326,40 @@ static bool record(void *user, const char *line, size_t n) {
     return true;
 }
 
+/* Keep the producer, group mask and G1 formatter connected. */
+static void queue_diag(void) {
+    uint16_t items[2];
+    gpib_4882_source_t source = {.summary=1, .queue=true,
+        .fifo={.items=items, .capacity=2}};
+    gpib_4882_report_t r;
+    char text[GPIB_DIAG_LINE_MAX + 1];
+    gpib_diag_stream_t s = {0};
+    start(standard);
+    REQUIRE(gpib_4882_bind_sources(&m, &source, 1));
+    REQUIRE(gpib_diag_exclude(&dev, ~(uint32_t)GPIB_DIAG_STATUS) == GPIB_OK);
+    REQUIRE(gpib_4882_enqueue(&m, 1, 21));
+    REQUIRE(gpib_4882_enqueue(&m, 1, 22));
+    while (gpib_diag_poll(&dev, &s, 0, 0, record, text) == GPIB_OK) {}
+    REQUIRE(!gpib_4882_enqueue(&m, 1, 23));
+    REQUIRE(gpib_diag_poll(&dev, &s, 0, 0, record, text) == GPIB_OK);
+    CHECK(strstr(text, " ev=MSG_FIFO summary=1 op=FULL depth=2") != NULL);
+    CHECK(items[0] == 21 && items[1] == 22);
+    REQUIRE(gpib_diag_exclude(&dev, ~(uint32_t)GPIB_DIAG_SCPI) == GPIB_OK);
+    CHECK(!gpib_4882_enqueue(&m, 1, 24));
+    CHECK(gpib_diag_poll(&dev, &s, 0, 0, record, text) == GPIB_NO_RESULT);
+    for (size_t i = 0; i <= GPIB_CFG_ERROR_DEPTH; ++i)
+        REQUIRE(gpib_4882_report_error(&m, -222) == GPIB_OK);
+    gpib_status_t rc;
+    do {
+        rc = gpib_diag_poll(&dev, &s, 0, 0, record, text);
+    } while (rc == GPIB_OK);
+    CHECK(rc == GPIB_NO_RESULT);
+    CHECK(strstr(text, " ev=SCPI_OVERFLOW ") && strstr(text, " dropped=2\r\n"));
+    REQUIRE(gpib_4882_diag(&m, &r) == GPIB_OK);
+    CHECK(r.counts.fifo_rejects == 2 && r.counts.lost_errors == 2);
+    stop();
+}
+
 /* Feed through DAV/NRFD/NDAC. Isolate SCPI even with a one-entry ring. */
 static void wire_diag(void) {
     start(standard);
@@ -355,6 +389,7 @@ static void wire_diag(void) {
 void suite_device_profile(void) {
 #if GPIB_CFG_DIAG_LEVEL > 0
     wire_diag();
+    queue_diag();
 #endif
     addressing();
     clear_output(0x14);

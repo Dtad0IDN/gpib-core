@@ -6,6 +6,8 @@
 #include "mock_port.h"
 #include "gpib/gpib_diag.h"
 #include "test_util.h"
+#include "../src/gpib_internal.h"
+#include "../src/message_internal.h"
 
 static uint8_t s_tx[64];
 
@@ -255,7 +257,229 @@ static void stream_test(void) {
 #endif
 }
 
+#if GPIB_CFG_DIAG_LEVEL > 0
+static uint64_t produced(gpib_context_t *ctx) {
+    gpib_trace_info_t info;
+    REQUIRE(gpib_trace_query(ctx, &info) == GPIB_OK);
+    return info.dropped + info.count;
+}
+
+static void filter_matrix(void) {
+    /* One representative per group, plus both sides of conditional filters.
+     * Sample-only events are generated through gpib_diag_sample below. */
+    static const struct {
+        unsigned mask, level;
+        uint16_t kind, b;
+        uint32_t c;
+        const char *name;
+    } cases[] = {
+#define ROW(group, level, kind, b, c) {GPIB_DIAG_##group, level, GPIB_TRC_##kind, b, c, " ev=" #kind " "}
+        ROW(CORE, 1, FAULT, 0, 0), ROW(CORE, 2, START, 0, 0),
+        ROW(EXEC, 1, DEADLINE_EXPIRE, 0, 0), ROW(EXEC, 2, ACCOUNT, 0, 0),
+        ROW(TXN, 1, RESULT, GPIB_TERM_TIMEOUT, 0),
+        ROW(TXN, 2, RESULT, GPIB_TERM_COMPLETED, 0),
+        ROW(PORT, 1, SAMPLE_FAILED, 0, 0), ROW(PORT, 2, SAMPLE_OK, 0, 0),
+        ROW(VISA, 1, VISA, 0, 0x80000000u), ROW(VISA, 2, VISA, 0, 0x7fffffffu),
+        ROW(PROGRESS, 2, STALL, 0, 0), ROW(RESOURCES, 1, EVENT_DROP, 0, 1),
+        ROW(RESOURCES, 2, BLOCK_READY, 0, 0), ROW(MESSAGES, 1, MSG_REJECT, 0, 0),
+        ROW(MESSAGES, 2, MSG_IN, 0, 0), ROW(STATUS, 2, MSG_REG, 0, 0),
+        ROW(STATUS, 1, MSG_FIFO, MSG_FULL, 1), ROW(STATUS, 2, MSG_FIFO, MSG_PUSH, 1),
+        ROW(SCPI, 1, SCPI_OVERFLOW, 0, 2), ROW(SCPI, 1, REMOTE_SCPI, 0xffff, 0),
+        ROW(SCPI, 2, REMOTE_SCPI, 0, 0),
+#if GPIB_API_ENABLED
+        ROW(API, 1, API_DROP, 0, 0), ROW(API, 1, API_FAIL, 0, 0),
+        ROW(API, 1, API_LATE, 0, 0), ROW(API, 1, API_REJECT, 0, 0),
+        ROW(API, 2, API_DONE, 0, 0),
+#endif
+#undef ROW
+    };
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_port_t m;
+    struct sink out = {0};
+    start_mock(&ctx, &m);
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        uint64_t n = produced(&ctx);
+        gpib_diag_stream_t s = {.started=true, .epoch=ctx.epoch, .next=n};
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            uint32_t mask = cases[i].mask;
+            REQUIRE(gpib_diag_exclude(&ctx, pass ? ~mask : mask) == GPIB_OK);
+            gpib_trace_write_at(&ctx, cases[i].kind, UINT16_MAX, cases[i].b, cases[i].c, UINT64_MAX);
+            bool visible = pass && GPIB_CFG_DIAG_LEVEL >= cases[i].level;
+            CHECK(produced(&ctx) == n + visible);
+            gpib_status_t status = gpib_diag_poll(&ctx, &s, 0, 0, capture, &out);
+            CHECK(status == (visible ? GPIB_OK : GPIB_NO_RESULT));
+            if (visible && status == GPIB_OK) CHECK(strstr(out.data, cases[i].name) != NULL);
+        }
+    }
+    REQUIRE(gpib_request_shutdown(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void sample_visibility(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_port_t m;
+    struct sink out = {0};
+    gpib_line_snap_t snap = {.now_us=42, .dav=true, .dio=0xa5};
+    gpib_diag_report_t live;
+    start_mock(&ctx, &m);
+    uint64_t n = produced(&ctx);
+    REQUIRE(gpib_diag_exclude(&ctx, GPIB_DIAG_BUS | GPIB_DIAG_FSM) == GPIB_OK);
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n);
+    REQUIRE(gpib_diag_exclude(&ctx, GPIB_DIAG_BUS) == GPIB_OK);
+    gpib_diag_sample(&ctx, &snap);
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n + (GPIB_CFG_DIAG_LEVEL >= 3));
+    n = produced(&ctx);
+    gpib_diag_stream_t s = {.started=true, .epoch=ctx.epoch, .next=n};
+    REQUIRE(gpib_diag_exclude(&ctx, GPIB_DIAG_FSM) == GPIB_OK);
+    gpib_diag_sample(&ctx, &snap);
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n + (GPIB_CFG_DIAG_LEVEL >= 4));
+    if (GPIB_CFG_DIAG_LEVEL >= 4) {
+        REQUIRE(gpib_diag_poll(&ctx, &s, 0, 0, capture, &out) == GPIB_OK);
+        CHECK(strstr(out.data, " ev=BUS ") != NULL);
+        CHECK((strstr(out.data, " dio=") != NULL) == (GPIB_CFG_DIAG_LEVEL == 5));
+        if (GPIB_CFG_DIAG_LEVEL == 5) CHECK(strstr(out.data, " dio=0x000000A5") != NULL);
+    }
+    n = produced(&ctx);
+    snap.dio = 0x3c;
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n + (GPIB_CFG_DIAG_LEVEL == 5));
+    REQUIRE(gpib_diag_live(&ctx, &live) == GPIB_OK);
+    CHECK(live.dio_valid == (GPIB_CFG_DIAG_LEVEL == 5));
+    CHECK(live.dio == (GPIB_CFG_DIAG_LEVEL == 5 ? 0x3c : 0));
+    n = produced(&ctx);
+    gpib_diag_sample(&ctx, NULL);
+    gpib_diag_sample(&ctx, NULL);
+    CHECK(produced(&ctx) == n + 1);
+    REQUIRE(gpib_diag_live(&ctx, &live) == GPIB_OK);
+    CHECK(live.sample_failed && live.sample_us == 42 && !live.dio_valid);
+    snap.now_us = 45;
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n + 1 + (GPIB_CFG_DIAG_LEVEL >= 2) + (GPIB_CFG_DIAG_LEVEL >= 4));
+    REQUIRE(gpib_diag_live(&ctx, &live) == GPIB_OK);
+    CHECK(!live.sample_failed && live.dio_valid == (GPIB_CFG_DIAG_LEVEL == 5));
+    s.next = n = produced(&ctx);
+    snap.dav = false;
+    gpib_diag_sample(&ctx, &snap);
+    snap.dio = 0xff;
+    gpib_diag_sample(&ctx, &snap);
+    CHECK(produced(&ctx) == n + (GPIB_CFG_DIAG_LEVEL >= 4));
+    if (GPIB_CFG_DIAG_LEVEL >= 4) {
+        REQUIRE(gpib_diag_poll(&ctx, &s, 0, 0, capture, &out) == GPIB_OK);
+        CHECK(!strstr(out.data, " dio="));
+    }
+    REQUIRE(gpib_diag_live(&ctx, &live) == GPIB_OK);
+    CHECK(!live.dio_valid && !live.dio);
+    REQUIRE(gpib_request_shutdown(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void device_loss_reports(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_port_t m;
+    struct sink out = {0};
+    start_mock(&ctx, &m);
+    REQUIRE(gpib_diag_exclude(&ctx, ~(uint32_t)GPIB_DIAG_RESOURCES) == GPIB_OK);
+    gpib_diag_stream_t s = {.started=true, .epoch=ctx.epoch, .next=produced(&ctx)};
+    for (unsigned i = 0; i < GPIB_CFG_DEVICE_EVENTS + 9u; ++i) {
+        mock_push_event(&m, (gpib_port_event_t){.type=GPIB_PEVT_DEVICE_CMD, .data=(uint8_t)i});
+        REQUIRE(!gpib_executor_pump_events(&ctx, 1));
+        unsigned lost = i < GPIB_CFG_DEVICE_EVENTS ? 0 : i + 1u - GPIB_CFG_DEVICE_EVENTS;
+        gpib_status_t status = gpib_diag_poll(&ctx, &s, 0, 0, capture, &out);
+        if (lost == 1 || lost == 2 || lost == 4 || lost == 8) {
+            char expected[64];
+            snprintf(expected, sizeof(expected), " ev=EVENT_DROP queue=DEVICE drops=%u\r\n", lost);
+            CHECK(status == GPIB_OK && strstr(out.data, expected));
+        } else CHECK(status == GPIB_NO_RESULT);
+    }
+    gpib_fault_snapshot_t snap;
+    REQUIRE(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
+    CHECK(snap.device_events_dropped == 9 && !snap.df_events_dropped);
+    uint8_t cmd;
+    for (unsigned i = 0; i < GPIB_CFG_DEVICE_EVENTS; ++i) {
+        REQUIRE(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
+        CHECK(cmd == (uint8_t)(9u + i));
+    }
+    CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_NO_RESULT);
+    ctx.dev_evt_dropped = UINT64_MAX - 1u;
+    gpib_event_drop(&ctx, false);
+    gpib_event_drop(&ctx, false);
+    REQUIRE(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
+    CHECK(snap.device_events_dropped == UINT64_MAX && !snap.df_events_dropped);
+    REQUIRE(gpib_request_shutdown(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(gpib_deinit(&ctx) == GPIB_OK);
+}
+
+static void stream_overrun(void) {
+    GPIB_CONTEXT_STORAGE_DEFINE(ctx);
+    mock_port_t m;
+    struct sink out = {0};
+    start_mock(&ctx, &m);
+    uint64_t base = produced(&ctx);
+    gpib_diag_stream_t fast = {.started=true, .epoch=ctx.epoch, .next=base};
+    gpib_diag_stream_t slow = fast;
+    for (size_t i = 0; i < GPIB_CFG_TRACE_EVENTS + 5u; ++i) {
+        REQUIRE(gpib_diag_visa(&ctx, (uint32_t)i, UINT32_MAX) == GPIB_OK);
+        REQUIRE(gpib_diag_poll(&ctx, &fast, i, 0, capture, &out) == GPIB_OK);
+        CHECK(strstr(out.data, " lost=0 ev=VISA ") != NULL);
+        out.busy = true;
+        CHECK(gpib_diag_poll(&ctx, &slow, i, 0, capture, &out) == GPIB_BUSY_RESOURCES);
+        CHECK(slow.next == base);
+        out.busy = false;
+    }
+    CHECK(gpib_diag_poll(&ctx, &fast, 0, 0, capture, &out) == GPIB_NO_RESULT);
+    REQUIRE(gpib_diag_poll(&ctx, &slow, 0, 0, capture, &out) == GPIB_OK);
+    CHECK(strstr(out.data, " lost=5 ev=VISA tag=5 ") != NULL);
+    /* Snapshot and heartbeat retries must never consume a ring record. */
+    gpib_monitor_capture(&ctx, GPIB_TERM_TIMEOUT, GPIB_FAULT_NONE, -1);
+    gpib_monitor_capture(&ctx, GPIB_TERM_IFC, GPIB_FAULT_NONE, -1);
+    uint64_t cursor = fast.next;
+    out.busy = true;
+    CHECK(gpib_diag_poll(&ctx, &fast, 10, 10, capture, &out) == GPIB_BUSY_RESOURCES);
+    CHECK(!fast.snapshot_id && fast.next == cursor && !fast.last_beat_us);
+    out.busy = false;
+    REQUIRE(gpib_diag_poll(&ctx, &fast, 10, 10, capture, &out) == GPIB_OK);
+    CHECK(strstr(out.data, " ev=SNAPSHOT ") && strstr(out.data, " reason=TIMEOUT "));
+    CHECK(!strstr(out.data, " seq=") && !strstr(out.data, " lost=") && fast.next == cursor);
+    REQUIRE(gpib_diag_poll(&ctx, &slow, 10, 10, capture, &out) == GPIB_OK);
+    CHECK(slow.snapshot_id == fast.snapshot_id && slow.snapshot_id && slow.next == base + 6u);
+    out.busy = true;
+    CHECK(gpib_diag_poll(&ctx, &fast, 10, 10, capture, &out) == GPIB_BUSY_RESOURCES);
+    CHECK(!fast.last_beat_us && fast.next == cursor);
+    out.busy = false;
+    REQUIRE(gpib_diag_poll(&ctx, &fast, 10, 10, capture, &out) == GPIB_OK);
+    CHECK(strstr(out.data, " ev=HEARTBEAT ") && fast.last_beat_us == 10 && fast.next == cursor);
+    REQUIRE(gpib_diag_clear_snapshot(&ctx) == GPIB_OK);
+    gpib_monitor_capture(&ctx, GPIB_TERM_IFC, GPIB_FAULT_NONE, -1);
+    REQUIRE(gpib_diag_poll(&ctx, &fast, 11, 0, capture, &out) == GPIB_OK);
+    CHECK(strstr(out.data, " reason=IFC ") && fast.snapshot_id != slow.snapshot_id);
+    /* Seed a full ring just before the 64-bit sequence wraps. */
+    ctx.trace_dropped = UINT64_MAX - ctx.trace_count;
+    fast.next = UINT64_MAX;
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE(gpib_diag_visa(&ctx, i, UINT32_MAX) == GPIB_OK);
+        CHECK(gpib_diag_poll(&ctx, &fast, 0, 0, capture, &out) == GPIB_OK);
+        CHECK(fast.next == i && strstr(out.data, " lost=0 ev=VISA "));
+    }
+    CHECK(gpib_diag_poll(&ctx, &fast, 0, 0, capture, &out) == GPIB_NO_RESULT);
+    REQUIRE(gpib_request_shutdown(&ctx) == GPIB_OK);
+    REQUIRE(gpib_process(&ctx) == GPIB_OK);
+    REQUIRE(gpib_deinit(&ctx) == GPIB_OK);
+}
+#endif
+
 void suite_trace(void) {
+#if GPIB_CFG_DIAG_LEVEL > 0
+    filter_matrix();
+    sample_visibility();
+    stream_overrun();
+    device_loss_reports();
+#endif
 #if GPIB_CFG_DIAG_LEVEL >= 2 && GPIB_CFG_TRACE_EVENTS >= 16
     trc_01_ordered_events();
     trc_02_wrap_policy();

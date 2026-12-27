@@ -869,8 +869,7 @@ static void ah_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
                 ctx->dev_evt_count++;
                 RES(gpib_res_events(ctx));
             } else {
-                ctx->dev_evt_dropped++;
-                RES(gpib_res_drop(ctx, false));
+                gpib_event_drop(ctx, false);
             }
             GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, snap->dio);
         } else {
@@ -1036,8 +1035,7 @@ static void df_push(struct gpib_context *ctx, gpib_df_event_kind_t kind,
         RES(gpib_res_events(ctx));
         return;
     }
-    ctx->df_evt_dropped++;
-    RES(gpib_res_drop(ctx, true));
+    gpib_event_drop(ctx, true);
     if (!ctx->fault_latched) {
         MON_CAPTURE(ctx, GPIB_TERM_FAULT, GPIB_FAULT_DF_EVENT_LOST, -1);
         ctx->fault_latched = true;
@@ -1406,8 +1404,7 @@ static void dev_wait_step(struct gpib_context *ctx,
                     ctx->dev_evt_count++;
                     RES(gpib_res_events(ctx));
                 } else {
-                    ctx->dev_evt_dropped++;
-                    RES(gpib_res_drop(ctx, false));
+                    gpib_event_drop(ctx, false);
                 }
                 GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, snap->dio);
             }

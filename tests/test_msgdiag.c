@@ -112,6 +112,35 @@ static void sources(void) {
 #endif
 
 #if GPIB_CFG_DIAG_LEVEL > 0 || GPIB_CFG_SCPI_QUERIES
+/* Move the head through every physical slot and overflow a wrapped FIFO.
+ * With a single slot even the original error is replaced by the marker. */
+static void wrapped_errors(void) {
+    gpib_4882_error_t e;
+    init();
+    for (unsigned i = 0; i < GPIB_CFG_ERROR_DEPTH; ++i)
+        REQUIRE(gpib_4882_report_error(&module, (int16_t)(i + 1u)) == GPIB_OK);
+    for (unsigned i = 0; i < GPIB_CFG_ERROR_DEPTH + 1u; ++i) {
+        REQUIRE(gpib_4882_error_pop(&module, &e) == GPIB_OK);
+        CHECK(e.code == (int)(i + 1u));
+        REQUIRE(gpib_4882_report_error(&module, (int16_t)(GPIB_CFG_ERROR_DEPTH + i + 1u)) == GPIB_OK);
+    }
+    for (unsigned i = 0; i < 17; ++i)
+        REQUIRE(gpib_4882_report_error(&module, -222) == GPIB_OK);
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_4882_report_t r = report();
+    CHECK(r.errors == GPIB_CFG_ERROR_DEPTH && r.counts.lost_errors == 18);
+    CHECK(r.last_error.code == -222 && r.counts.errors == 2u * GPIB_CFG_ERROR_DEPTH + 18u);
+#endif
+    for (unsigned i = 0; i < GPIB_CFG_ERROR_DEPTH; ++i) {
+        REQUIRE(gpib_4882_error_peek(&module, 0, &e) == GPIB_OK);
+        int expected = i + 1u == GPIB_CFG_ERROR_DEPTH ? -350 : (int)(GPIB_CFG_ERROR_DEPTH + 2u + i);
+        CHECK(e.code == expected);
+        REQUIRE(gpib_4882_error_pop(&module, &e) == GPIB_OK);
+        CHECK(e.code == expected);
+    }
+    CHECK(gpib_4882_error_pop(&module, &e) == GPIB_NO_RESULT);
+}
+
 static void errors(void) {
     gpib_4882_error_t e;
     static const struct { const char *line; int code; unsigned esr; } cases[] = {
@@ -258,6 +287,7 @@ void suite_msgdiag(void) {
 #endif
 #if GPIB_CFG_DIAG_LEVEL > 0 || GPIB_CFG_SCPI_QUERIES
     errors();
+    wrapped_errors();
 #else
     gpib_4882_error_t e;
     CHECK(gpib_4882_error_pop(&module, &e) == GPIB_UNSUPPORTED);

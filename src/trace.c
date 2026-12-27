@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gpib_internal.h"
+#include "message_internal.h"
 #include "gpib/gpib_diag.h"
 
 #if GPIB_CFG_TRACE_EVENTS > 0
@@ -67,6 +68,10 @@ static void write_record(struct gpib_context *ctx, uint16_t kind, uint16_t a,
     case GPIB_TRC_REMOTE_SCPI:
         if (!b) return;
         break;
+    case GPIB_TRC_MSG_FIFO:
+        if (b != MSG_FULL) return;
+        break;
+    case GPIB_TRC_EVENT_DROP:
     case GPIB_TRC_SCPI_ERROR: case GPIB_TRC_SCPI_OVERFLOW: case GPIB_TRC_MSG_REJECT:
 #if GPIB_API_ENABLED
     case GPIB_TRC_API_FAIL: case GPIB_TRC_API_REJECT:

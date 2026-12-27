@@ -10,7 +10,8 @@ param([switch]$Messages4K,
       [ValidateSet('CONFIG','STANDARD','COMPACT','H743')][string]$Profile = 'CONFIG',
       [ValidateRange(0,5)][int]$DiagLevel,
       [ValidateRange(0,65535)][int]$TraceEvents,
-      [ValidateRange(0,1)][int]$ScpiQueries)
+      [ValidateRange(0,1)][int]$ScpiQueries,
+      [ValidateRange(1,255)][int]$QueueDepth)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 New-Item -ItemType Directory -Force -Path build | Out-Null
@@ -27,6 +28,13 @@ $min = @('-DGPIB_CFG_MAX_OPERATIONS=2','-DGPIB_CFG_MAX_BLOCKS=2','-DGPIB_CFG_DEV
 $minEvents = if ($PSBoundParameters.ContainsKey('TraceEvents') -and $TraceEvents -eq 0) { 0 } else { 8 }
 $warnMin = $warn + "-DGPIB_CFG_TRACE_EVENTS=$minEvents"
 if ($PSBoundParameters.ContainsKey('TraceEvents')) { $warn += "-DGPIB_CFG_TRACE_EVENTS=$TraceEvents" }
+
+# Stress the full targets. The two min parity builds retain their own limits.
+if ($PSBoundParameters.ContainsKey('QueueDepth')) {
+    foreach ($key in 'API_EVENTS','ERROR_DEPTH','DEVICE_EVENTS','DF_EVENTS') {
+        $warn += "-DGPIB_CFG_${key}=$QueueDepth"
+    }
+}
 
 # Controller-role full suite
 gcc $controller @warn @src `

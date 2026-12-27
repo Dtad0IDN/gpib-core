@@ -642,7 +642,7 @@ static void dv_remote(void) {
     /* GTL did not unlisten us. Foreign MLA must not re-enter REMS. */
     CHECK(ctx.line.addr.lads && ctx.rl.state == GPIB_RL_LOCS);
     EXPECT_EDGE(RL, GPIB_RL_LOCS, GPIB_WHY_COMMAND + GPIB_CMD_GTL);
-    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    if (GPIB_CFG_DF_EVENTS >= 2) expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
     expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
     empty_df(&ctx);
     dv_commands(&ctx, &p, (uint8_t[]){ 0x25 }, 1);
@@ -652,7 +652,7 @@ static void dv_remote(void) {
     expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LOCS);
     CHECK(!ctx.rtl_pulse);
     dv_commands(&ctx, &p, (uint8_t[]){ 0x3f, 0x11, 0x25, 0x3f, 0x01 }, 5);
-    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LWLS);
+    if (GPIB_CFG_DF_EVENTS >= 2) expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_LWLS);
     expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_RWLS);
     REQUIRE(gpib_device_local(&ctx) == GPIB_OK);
     REQUIRE(gpib_process(&ctx) == GPIB_OK);
@@ -690,9 +690,9 @@ static void dv_remote_le(bool locked) {
     /* DIO8 set on both address bytes. DCL, SDC and GET preserve RL. */
     dv_commands(&ctx, &p, (uint8_t[]){ 0xa5, 0xe3, 0x94, 0x84, 0x88 }, 5);
     CHECK(ctx.rl.state == remote && ctx.line.addr.lads);
-    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, remote);
-    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
-    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    if (GPIB_CFG_DF_EVENTS >= 4) expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, remote);
+    if (GPIB_CFG_DF_EVENTS >= 3) expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    if (GPIB_CFG_DF_EVENTS >= 2) expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
     expect_df(&ctx, GPIB_DF_TRIGGER, 0, 0);
     empty_df(&ctx);
     /* Even with LADS still true, an unrelated SAD cannot select RL. */
@@ -744,17 +744,27 @@ static void dv_commands_df(void) {
     mock_ctrl_port_t p;
     start_dev(&ctx, &p);
     dv_commands(&ctx, &p, (uint8_t[]){ 0x04, 0x08, 0x14, 0x14 }, 4);
-    expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    if (GPIB_CFG_DF_EVENTS >= 2) expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
     expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
     empty_df(&ctx);
+    /* Keep both trigger deliveries observable even with a one-slot DF queue. */
+#if GPIB_CFG_DF_EVENTS < 5
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x04 }, 2);
+    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x04 }, 1);
+#else
     dv_commands(&ctx, &p, (uint8_t[]){ 0x25, 0x04, 0x04, 0x08, 0x08, 0x14 }, 6);
     expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+#endif
     expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
     /* Example DF consumer: events remain visible, but an in-progress
      * measurement neither stops nor starts a second time (2.11.5). */
     unsigned starts = 0;
     bool busy = false;
     for (unsigned i = 0; i < 2; ++i) {
+#if GPIB_CFG_DF_EVENTS < 5
+        dv_commands(&ctx, &p, (uint8_t[]){ 0x08 }, 1);
+#endif
         gpib_df_event_t ev;
         REQUIRE(gpib_poll_df_event(&ctx, &ev) == GPIB_OK);
         CHECK(ev.kind == GPIB_DF_TRIGGER);
@@ -763,6 +773,9 @@ static void dv_commands_df(void) {
             busy = true;
         }
     }
+#if GPIB_CFG_DF_EVENTS < 5
+    dv_commands(&ctx, &p, (uint8_t[]){ 0x14 }, 1);
+#endif
     CHECK(starts == 1 && busy && ctx.dt.state == GPIB_DT_DTIS);
     expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
     CHECK(ctx.line.addr.lads);
@@ -848,18 +861,36 @@ static void dv_df_counter(void) {
     mock_ctrl_port_t p;
     gpib_fault_snapshot_t snap;
     start_dev(&ctx, &p);
-    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS + 2u; ++i) {
-        uint8_t raw = 0;
-        dv_commands(&ctx, &p, (uint8_t[]){ 0x14 }, 1);
-        CHECK(gpib_poll_device_event(&ctx, &raw) == GPIB_OK && raw == 0x14);
+    dv_commands(&ctx, &p, (uint8_t[]){0x25}, 1);
+    uint8_t raw;
+    REQUIRE(gpib_poll_device_event(&ctx, &raw) == GPIB_NO_RESULT);
+#if GPIB_CFG_DIAG_LEVEL > 0
+    REQUIRE(gpib_diag_exclude(&ctx, ~(uint32_t)GPIB_DIAG_RESOURCES) == GPIB_OK);
+    uint64_t before = ctx.trace_dropped + ctx.trace_count;
+#endif
+    static const uint8_t commands[] = {0x14, 0x04, 0x08};
+    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS + 9u; ++i) {
+        uint8_t cmd = commands[i % 3u];
+        dv_commands(&ctx, &p, &cmd, 1);
+        CHECK(gpib_poll_device_event(&ctx, &raw) == GPIB_OK && raw == cmd);
         if (i + 1 == GPIB_CFG_DF_EVENTS) CHECK(!ctx.fault_latched);
     }
     REQUIRE(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
     CHECK(snap.fault_latched && snap.fault_code == GPIB_FAULT_DF_EVENT_LOST);
-    CHECK(snap.device_events_dropped == 0);
-    CHECK(snap.df_events_dropped == 2);
-    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS; ++i)
-        expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
+    CHECK(snap.device_events_dropped == 0 && snap.df_events_dropped == 9);
+#if GPIB_CFG_DIAG_LEVEL > 0
+    gpib_diag_report_t first;
+    REQUIRE(gpib_diag_snapshot(&ctx, &first) == GPIB_OK);
+    CHECK(first.fault == GPIB_FAULT_DF_EVENT_LOST && first.reason == GPIB_TERM_FAULT);
+    CHECK(ctx.trace_dropped + ctx.trace_count == before + 4u);
+    size_t last = (ctx.trace_head + GPIB_CFG_TRACE_EVENTS - 1u) % GPIB_CFG_TRACE_EVENTS;
+    CHECK(ctx.trace.tag[last].kind == GPIB_TRC_EVENT_DROP && ctx.trace.tag[last].a == 1);
+    CHECK(ctx.trace.c[last] == 8);
+#endif
+    for (size_t i = 0; i < GPIB_CFG_DF_EVENTS; ++i) {
+        uint8_t cmd = commands[(i + 9u) % 3u];
+        expect_df(&ctx, cmd == 0x08 ? GPIB_DF_TRIGGER : GPIB_DF_CLEAR, cmd, 0);
+    }
     empty_df(&ctx);
     end_df(&ctx);
 }
@@ -912,9 +943,9 @@ static void dv_observer(void) {
     vbus_release(&p.c.bus, 2, VBL_ATN);
     REQUIRE(gpib_process(&ctx) == GPIB_OK);
     CHECK(ctx.line.seq == GPIB_LSEQ_IDLE);
-    expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
-    expect_df(&ctx, GPIB_DF_TRIGGER, 0, 0);
-    expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
+    if (GPIB_CFG_DF_EVENTS >= 4) expect_df(&ctx, GPIB_DF_REMOTE_STATE, 0, GPIB_RL_REMS);
+    if (GPIB_CFG_DF_EVENTS >= 3) expect_df(&ctx, GPIB_DF_TRIGGER, 0, 0);
+    if (GPIB_CFG_DF_EVENTS >= 2) expect_df(&ctx, GPIB_DF_CLEAR, 0x04, 0);
     expect_df(&ctx, GPIB_DF_CLEAR, 0x14, 0);
     empty_df(&ctx);
     end_df(&ctx);

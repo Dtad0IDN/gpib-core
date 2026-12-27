@@ -11,6 +11,11 @@ typedef gpib_api_client_slot_t client_t;
 #define TRACE(a, k, x, y, id) GPIB_TRACE((a)->ctx, GPIB_TRC_API_##k, x, y, id)
 #define RECORD(a, k, r) TRACE(a, k, (r)->info.address.primary, (r)->info.operation, (r)->info.request)
 
+/* Cumulative diagnostics stay at their maximum until reinitialization. */
+static void count_event(uint32_t *value) {
+    if (*value != UINT32_MAX) ++*value;
+}
+
 static bool live(const gpib_api_t *a) {
     return a && a->ctx && a->epoch && a->ctx->epoch == a->epoch &&
            a->ctx->line.protocol_busy;
@@ -72,7 +77,7 @@ gpib_status_t gpib_api_deinit(gpib_api_t *a) {
 
 static gpib_status_t reject(gpib_api_t *a, gpib_status_t st, uint64_t tag) {
     (void)tag;
-    ++a->report.rejected;
+    count_event(&a->report.rejected);
     TRACE(a, REJECT, st, 0, tag);
     return st;
 }
@@ -144,7 +149,7 @@ gpib_status_t gpib_api_close(gpib_api_t *a, gpib_session_t id) {
 static uint32_t bit(uint8_t pad) { return UINT32_C(1) << pad; }
 
 static gpib_status_t conflict(gpib_api_t *a, gpib_session_t id) {
-    ++a->report.lock_conflicts;
+    count_event(&a->report.lock_conflicts);
     return reject(a, GPIB_BUSY_RESOURCES, id);
 }
 
@@ -230,9 +235,9 @@ static void notify(gpib_api_t *a, client_t *c, gpib_api_event_t ev) {
     if (c->count == GPIB_CFG_API_EVENTS) {
         c->head = (uint8_t)((c->head + 1u) % GPIB_CFG_API_EVENTS);
         --c->count;
-        ++c->lost;
-        ++a->report.dropped_events;
-        TRACE(a, DROP, c->count, 0, c->id);
+        count_event(&c->lost);
+        count_event(&a->report.dropped_events);
+        TRACE(a, DROP, c->lost, c->lost >> 16, c->id);
     }
     c->events[(c->head + c->count) % GPIB_CFG_API_EVENTS] = ev;
     ++c->count;
@@ -291,7 +296,7 @@ static gpib_status_t enqueue(gpib_api_t *a, gpib_session_t id, gpib_api_op_t op,
         r->result = (gpib_api_result_t){ .operation = op, .decode_status = GPIB_NO_RESULT };
         r->warned = r->orphan = false;
         *out = token;
-        ++a->report.submitted;
+        count_event(&a->report.submitted);
         ++a->report.queued;
         uint32_t used = a->report.queued + a->report.ready + (a->running != NULL);
         if (used > a->report.high_water) a->report.high_water = used;
@@ -358,12 +363,12 @@ static void finish(gpib_api_t *a, slot_t *r, gpib_result_t terminal) {
     r->result.terminal = terminal;
     r->result.visa_hint = gpib_api_visa_hint(terminal.status, terminal.reason);
     if (terminal.reason == GPIB_TERM_COMPLETED && terminal.status == GPIB_OK) {
-        ++d->completed;
+        count_event(&d->completed);
         RECORD(a, DONE, r);
     } else {
-        ++d->failed;
-        if (terminal.reason == GPIB_TERM_TIMEOUT) ++d->timed_out;
-        if (terminal.reason == GPIB_TERM_CANCELED) ++d->canceled;
+        count_event(&d->failed);
+        if (terminal.reason == GPIB_TERM_TIMEOUT) count_event(&d->timed_out);
+        if (terminal.reason == GPIB_TERM_CANCELED) count_event(&d->canceled);
         if (!d->first_failed) {
             d->first_failed = r->info.request;
             d->first_failure = r->info;
@@ -573,7 +578,7 @@ gpib_status_t gpib_api_process(gpib_api_t *a) {
     }
     uint64_t now = clock_us(a);
     if (gpib_take_srq(a->ctx) == GPIB_OK) {
-        ++a->report.srq;
+        count_event(&a->report.srq);
         EACH(i, a->clients) {
             client_t *c = &a->clients[i];
             if (c->id && c->subscribed)
@@ -586,7 +591,7 @@ gpib_status_t gpib_api_process(gpib_api_t *a) {
         if (r->info.state == GPIB_API_READY) {
 #if GPIB_CFG_ACK_WARN_US > 0
             if (!r->warned && now - r->info.finished_us >= GPIB_CFG_ACK_WARN_US) {
-                ++a->report.late_releases;
+                count_event(&a->report.late_releases);
                 r->warned = true;
                 RECORD(a, LATE, r);
             }
@@ -600,7 +605,7 @@ gpib_status_t gpib_api_process(gpib_api_t *a) {
 #if GPIB_CFG_QUEUE_WARN_US > 0
             if (!r->warned && now - r->info.submitted_us >= GPIB_CFG_QUEUE_WARN_US) {
                 r->warned = true;
-                ++a->report.queue_warnings;
+                count_event(&a->report.queue_warnings);
                 RECORD(a, WAIT, r);
             }
 #endif

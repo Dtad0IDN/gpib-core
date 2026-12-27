@@ -161,6 +161,7 @@ void gpib_lineexec_poll_idle(struct gpib_context *ctx);
 
 /* Release all lines (used when the action ends or the instance stops). */
 void gpib_lineexec_release(struct gpib_context *ctx);
+void gpib_event_drop(gpib_context_t *ctx, bool df);
 void gpib_lineexec_drain_rx(struct gpib_context *ctx);
 
 /* --- binary trace (trace.c) ----------------------------------------------- */
@@ -208,7 +209,6 @@ void gpib_res_txn_ready(gpib_context_t *ctx, uint16_t slot);
 void gpib_res_release(gpib_context_t *ctx, gpib_handle_t h);
 gpib_status_t gpib_res_reject(gpib_context_t *ctx, gpib_handle_t h, gpib_status_t status);
 void gpib_res_batch(gpib_context_t *ctx);
-void gpib_res_drop(gpib_context_t *ctx, bool df);
 void gpib_res_events(gpib_context_t *ctx);
 #define RES(call) do { call; } while (0)
 #define ACK_REJECT(status) gpib_res_reject(ctx, handle, status)

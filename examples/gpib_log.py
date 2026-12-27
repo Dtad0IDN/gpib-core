@@ -54,17 +54,16 @@ def parse(line):
             raise ValueError("invalid field")
         number = value.isdecimal() or (key == "code" and value.startswith("-") and value[1:].isdecimal())
         fields[key] = int(value) if number else value
-    for key in ("epoch", "us"):
-        if not isinstance(fields.get(key), int):
-            raise ValueError(key)
+    counters = ("epoch", "us")
     if fields["ev"] in ("HEARTBEAT", "SNAPSHOT"):
         # Out-of-band frames never advance the trace ring cursor.
         if "seq" in fields or "lost" in fields:
             raise ValueError("unexpected ring fields")
     else:
-        for key in ("seq", "lost"):
-            if not isinstance(fields.get(key), int):
-                raise ValueError(key)
+        counters += ("seq", "lost")
+    for key in counters:
+        if not isinstance(fields.get(key), int) or not 0 <= fields[key] < 2**64:
+            raise ValueError(key)
     if fields["ev"] == "VISA":
         fields.update(visa_fields(int(str(fields["visa_status"]), 0)))
     if fields["ev"] in ("API_FAIL", "API_REJECT") and "visa_hint" in fields:
@@ -105,10 +104,12 @@ def receive(src, fd, echo=False, *, serial=False):
                     epoch, seq = fields["epoch"], fields["seq"]
                     if previous and epoch == previous[0]:
                         delta = seq - previous[1] - 1
-                        if delta < 0:
-                            fields["seq_restart"] = True
-                        elif delta != fields["lost"]:
-                            fields["observed_gap"] = delta
+                        # A normal wrap agrees with the MCU's unsigned loss count.
+                        if delta % (2**64) != fields["lost"]:
+                            if delta < 0:
+                                fields["seq_restart"] = True
+                            else:
+                                fields["observed_gap"] = delta
                     previous = epoch, seq
                 append(fd, "uart", fields)
                 if echo:

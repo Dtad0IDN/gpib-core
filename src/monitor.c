@@ -153,7 +153,8 @@ static void report(struct gpib_context *ctx, gpib_diag_report_t *out, int queued
     out->lines = ctx->monitor.lines;
     out->drive = ctx->monitor.drive;
     out->dio = ctx->monitor.dio;
-    out->dio_valid = GPIB_CFG_DIAG_LEVEL >= 5 && out->sampled && (out->lines & 1u);
+    out->dio_valid = GPIB_CFG_DIAG_LEVEL >= 5 && out->sampled &&
+        !out->sample_failed && (out->lines & 1u);
     out->fault = (uint8_t)ctx->fault_code;
     out->phase = ctx->line.seq;
     out->wait = (uint8_t)gpib_monitor_wait(ctx);

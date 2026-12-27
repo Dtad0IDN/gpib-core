@@ -3,6 +3,19 @@
 #include <string.h>
 #include "gpib_internal.h"
 
+/* Keep loss accounting independent of the compiled logging level.
+ * Report only the first loss and each doubling during sustained overload. */
+void gpib_event_drop(gpib_context_t *ctx, bool df) {
+    uint64_t *total = df ? &ctx->df_evt_dropped : &ctx->dev_evt_dropped;
+    if (*total == UINT64_MAX) return;
+    ++*total;
+#if GPIB_CFG_DIAG_LEVEL > 0
+    uint64_t n = *total;
+    if (!(n & (n - 1u)))
+        GPIB_TRACE(ctx, GPIB_TRC_EVENT_DROP, df, 0, n > UINT32_MAX ? UINT32_MAX : n);
+#endif
+}
+
 #if GPIB_CFG_DIAG_LEVEL >= 2
 static uint64_t stamp(gpib_context_t *ctx) {
     return ctx->port->now_us(ctx->port->user);
@@ -91,14 +104,6 @@ void gpib_res_full(gpib_context_t *ctx, bool txn, bool block) {
     if (txn) count(&c->txn_full);
     if (block) count(&c->block_full);
     GPIB_TRACE(ctx, GPIB_TRC_POOL_FULL, txn, block, c->queued);
-}
-
-/* Log the first drop and each doubling. Do not flood the trace during
- * sustained overload. The resource snapshot retains the exact totals. */
-void gpib_res_drop(gpib_context_t *ctx, bool df) {
-    uint64_t n = df ? ctx->df_evt_dropped : ctx->dev_evt_dropped;
-    if (n && !(n & (n - 1u)))
-        GPIB_TRACE(ctx, GPIB_TRC_EVENT_DROP, df, 0, n > UINT32_MAX ? UINT32_MAX : n);
 }
 
 void gpib_res_events(gpib_context_t *ctx) {

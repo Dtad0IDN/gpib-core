@@ -61,6 +61,7 @@ typedef struct {
 } gpib_api_info_t;
 
 typedef struct {
+    /* Cumulative counters through late_releases saturate at UINT32_MAX. */
     uint32_t submitted, completed, failed, canceled, timed_out;
     uint32_t queue_warnings;
     uint32_t rejected, lock_conflicts, dropped_events, srq, late_releases;
@@ -161,6 +162,8 @@ gpib_status_t gpib_api_poll(gpib_api_t *, gpib_session_t, gpib_request_id_t, gpi
 gpib_status_t gpib_api_release(gpib_api_t *, gpib_session_t, gpib_request_id_t);
 gpib_status_t gpib_api_subscribe_srq(gpib_api_t *, gpib_client_t, bool);
 /* Notifications are advisory. Poll remains authoritative after overflow. */
+/* lost is cumulative per connection, saturates at UINT32_MAX, and is also
+ * reported on GPIB_NO_RESULT. */
 gpib_status_t gpib_api_next_event(gpib_api_t *, gpib_client_t, gpib_api_event_t *, uint32_t *lost);
 gpib_status_t gpib_api_inspect(gpib_api_t *, gpib_session_t, gpib_request_id_t, gpib_api_info_t *);
 gpib_status_t gpib_api_diag(gpib_api_t *, gpib_api_report_t *);

@@ -346,6 +346,7 @@ static void event(struct line *l, uint16_t k, uint16_t a, uint16_t b, uint32_t c
         break;
     case GPIB_TRC_API_CONNECT: case GPIB_TRC_API_DISCONNECT: case GPIB_TRC_API_DROP:
         num(l, " client=", c);
+        if (k == GPIB_TRC_API_DROP) num(l, " drops=", ((uint32_t)b << 16) | a);
         break;
     case GPIB_TRC_API_OPEN: case GPIB_TRC_API_CLOSE: case GPIB_TRC_API_LOCK:
         num(l, " session=", c);
@@ -546,14 +547,17 @@ gpib_status_t gpib_diag_poll(gpib_context_t *ctx, gpib_diag_stream_t *stream,
     if (!ctx || !stream || !send) return GPIB_INVALID_ARGUMENT;
     if (ctx->lifecycle == GPIB_LC_UNINITIALIZED) return GPIB_INVALID_HANDLE;
     gpib_diag_stream_t s = *stream;
-    if (!s.started || s.epoch != ctx->epoch) {
+    bool fresh = !s.started || s.epoch != ctx->epoch;
+    if (fresh) {
         s = (gpib_diag_stream_t){ .epoch = ctx->epoch, .started = true,
             .last_beat_us = now_us };
     }
     /* trace_dropped is the absolute index of the oldest retained record.
      * Only the part this reader missed counts as a gap. */
     uint64_t oldest = ctx->trace_dropped;
-    uint64_t pos = s.next < oldest ? oldest : s.next;
+    /* A reader is in the retained window or at its end. Compare unsigned
+     * distances so that a window crossing UINT64_MAX never replays old data. */
+    uint64_t pos = fresh || s.next - oldest > ctx->trace_count ? oldest : s.next;
     bool pending = pos - oldest < ctx->trace_count;
     bool beat = interval_us && now_us - s.last_beat_us >= interval_us &&
         (!pending || !s.last_was_beat);

@@ -164,7 +164,7 @@ static void irq_burst(void) {
     CHECK(snap.srq_events == 2 && snap.device_events_dropped == 9);
     for (unsigned i=0; i<GPIB_CFG_DEVICE_EVENTS; ++i) {
         REQUIRE(gpib_poll_device_event(&dut,&byte) == GPIB_OK);
-        CHECK(byte == i+9);
+        CHECK(byte == (uint8_t)(i + 9u));
     }
     CHECK(gpib_poll_device_event(&dut,&byte) == GPIB_NO_RESULT);
     stop(&dut);

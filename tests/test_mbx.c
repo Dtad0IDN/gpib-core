@@ -407,29 +407,21 @@ static void dev_events_channel(void) {
     CHECK(gpib_process(&ctx) == GPIB_OK); /* partial, action ACTIVE */
     memset(&ev, 0, sizeof(ev));
     ev.type = (uint8_t)GPIB_PEVT_DEVICE_CMD;
-    ev.data = 0x14; /* DCL candidate */
-    mock_push_event(&m, ev);
-    ev.data = 0x08; /* GET candidate */
-    mock_push_event(&m, ev);
-    ev.data = 0x11; /* LLO candidate */
-    mock_push_event(&m, ev);
-    ev.data = 0x13;
-    mock_push_event(&m, ev);
-    ev.data = 0x01; /* overflows the 4-slot ring: drops 0x14 */
-    mock_push_event(&m, ev);
+    const uint8_t bytes[] = {0x14, 0x08, 0x11, 0x13, 0x01};
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        ev.data = bytes[i];
+        mock_push_event(&m, ev);
+    }
     CHECK(gpib_process(&ctx) == GPIB_OK);
     CHECK(gpib_result_peek(&ctx, b, &res) == GPIB_NO_RESULT); /* still running */
-    CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
-    CHECK(cmd == 0x08);
-    CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
-    CHECK(cmd == 0x11);
-    CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
-    CHECK(cmd == 0x13);
-    CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
-    CHECK(cmd == 0x01);
+    size_t lost = sizeof(bytes) > GPIB_CFG_DEVICE_EVENTS ? sizeof(bytes) - GPIB_CFG_DEVICE_EVENTS : 0;
+    for (size_t i = lost; i < sizeof(bytes); ++i) {
+        REQUIRE(gpib_poll_device_event(&ctx, &cmd) == GPIB_OK);
+        CHECK(cmd == bytes[i]);
+    }
     CHECK(gpib_poll_device_event(&ctx, &cmd) == GPIB_NO_RESULT);
     CHECK(gpib_get_fault_snapshot(&ctx, &snap) == GPIB_OK);
-    CHECK(snap.device_events_dropped == 1);
+    CHECK(snap.device_events_dropped == lost);
     /* The data block was never affected by the service channel. */
     CHECK(gpib_request_cancel(&ctx, t) == GPIB_OK);
     CHECK(gpib_process(&ctx) == GPIB_OK);

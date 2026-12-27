@@ -320,8 +320,7 @@ static void consume_event(struct gpib_context *ctx, const gpib_port_event_t *ev)
             ctx->dev_evt_count++;
             RES(gpib_res_events(ctx));
         } else {
-            ctx->dev_evt_dropped++;
-            RES(gpib_res_drop(ctx, false));
+            gpib_event_drop(ctx, false);
         }
         GPIB_TRACE(ctx, GPIB_TRC_DEVICE_CMD, 0, 0, ev->data);
         return;

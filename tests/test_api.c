@@ -304,16 +304,80 @@ static void competing(void) {
 #if GPIB_CFG_DIAG_LEVEL > 0
 static bool saw_failure;
 static bool consume(void *user, const char *line, size_t n) {
-    (void)user;
     char buf[GPIB_DIAG_LINE_MAX + 1];
     REQUIRE(n <= GPIB_DIAG_LINE_MAX);
     memcpy(buf, line, n);
     buf[n] = 0;
+    if (user && strstr(buf, "ev=API_DROP client=") && strstr(buf, " drops=4294967295\r\n"))
+        *(bool *)user = true;
     if (strstr(buf, "ev=API_FAIL ") && strstr(buf, "reason=TIMEOUT") && strstr(buf, "req="))
         saw_failure = true;
     return true;
 }
 #endif
+
+static void event_overrun(void) {
+    gpib_request_id_t ids[GPIB_CFG_API_EVENTS + 3u];
+    gpib_api_event_t ev;
+    gpib_api_report_t d;
+    uint32_t lost = 0;
+    start();
+#if GPIB_CFG_API_CLIENTS > 1
+    gpib_client_t other;
+    REQUIRE(gpib_api_connect(&api, &other) == GPIB_OK);
+#endif
+    for (unsigned i = 0; i < GPIB_CFG_API_EVENTS + 3u; ++i) {
+        REQUIRE(gpib_api_read(&api, s, &ids[i]) == GPIB_OK);
+        REQUIRE(gpib_api_abort(&api, s, ids[i]) == GPIB_OK);
+#if GPIB_CFG_API_REQUESTS > 1
+        if (!i) continue; /* Keep the result whose notification will be evicted. */
+#endif
+        REQUIRE(gpib_api_release(&api, s, ids[i]) == GPIB_OK);
+    }
+    for (unsigned i = 3; i < GPIB_CFG_API_EVENTS + 3u; ++i) {
+        REQUIRE(gpib_api_next_event(&api, c, &ev, &lost) == GPIB_OK);
+        CHECK(lost == 3 && ev.session == s && ev.request == ids[i] && ev.kind == GPIB_API_RESULT);
+    }
+    CHECK(gpib_api_next_event(&api, c, &ev, &lost) == GPIB_NO_RESULT && lost == 3);
+#if GPIB_CFG_API_REQUESTS > 1
+    (void)wait_for(s, ids[0], GPIB_TERM_CANCELED);
+    REQUIRE(gpib_api_release(&api, s, ids[0]) == GPIB_OK);
+#endif
+#if GPIB_CFG_API_CLIENTS > 1
+    CHECK(gpib_api_next_event(&api, other, &ev, &lost) == GPIB_NO_RESULT && lost == 0);
+    REQUIRE(gpib_api_disconnect(&api, other) == GPIB_OK);
+#endif
+    REQUIRE(gpib_api_diag(&api, &d) == GPIB_OK);
+    CHECK(d.dropped_events == 3 && !d.ready && !d.queued);
+    /* Seed near saturation instead of sending four billion notifications. */
+    REQUIRE(api.clients[0].id == c);
+    api.clients[0].lost = api.report.dropped_events = UINT32_MAX - 1u;
+    api.report.submitted = api.report.canceled = api.report.failed = UINT32_MAX - 1u;
+    for (unsigned i = 0; i < GPIB_CFG_API_EVENTS + 2u; ++i) {
+        REQUIRE(gpib_api_read(&api, s, &ids[i]) == GPIB_OK);
+        REQUIRE(gpib_api_abort(&api, s, ids[i]) == GPIB_OK);
+        if (i == GPIB_CFG_API_EVENTS + 1u) {
+#if GPIB_CFG_DIAG_LEVEL > 0
+            gpib_diag_stream_t stream = {0};
+            bool drop = false;
+            while (gpib_diag_poll(&dut, &stream, peer.now_us, 0, consume, &drop) == GPIB_OK) {}
+            CHECK(drop);
+#endif
+        }
+        REQUIRE(gpib_api_release(&api, s, ids[i]) == GPIB_OK);
+    }
+    REQUIRE(gpib_api_next_event(&api, c, &ev, &lost) == GPIB_OK);
+    CHECK(lost == UINT32_MAX && ev.request == ids[2]);
+    REQUIRE(gpib_api_diag(&api, &d) == GPIB_OK);
+    CHECK(d.dropped_events == UINT32_MAX && !d.ready && !d.queued);
+    CHECK(d.submitted == UINT32_MAX && d.failed == UINT32_MAX && d.canceled == UINT32_MAX);
+    REQUIRE(gpib_api_disconnect(&api, c) == GPIB_OK);
+    REQUIRE(gpib_api_connect(&api, &c) == GPIB_OK);
+    CHECK(gpib_api_next_event(&api, c, &ev, &lost) == GPIB_NO_RESULT && lost == 0);
+    REQUIRE(gpib_api_diag(&api, &d) == GPIB_OK);
+    CHECK(d.dropped_events == UINT32_MAX);
+    stop();
+}
 
 static void diagnostics(void) {
     start();
@@ -579,6 +643,7 @@ void suite_api(void) {
     operations();
     data_path();
     pool_and_events();
+    event_overrun();
     interruption();
     competing();
     diagnostics();

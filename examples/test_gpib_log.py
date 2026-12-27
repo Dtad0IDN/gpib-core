@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -83,6 +85,64 @@ class ReceiverTest(unittest.TestCase):
                               "HEARTBEAT", "RESULT", "TRUNCATED"])
             self.assertNotIn("seq_restart", data[5])
             self.assertNotIn("observed_gap", data[5])
+
+    @unittest.skipUnless(shutil.which("gcc"), "GCC required for the C formatter")
+    def test_all_c_event_names(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "frames"
+            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Iinclude",
+                            "-DGPIB_CFG_ROLE=GPIB_ROLE_CONTROLLER", "-DGPIB_CFG_API=1",
+                            "-DGPIB_CFG_DIAG_LEVEL=5", "-DGPIB_CFG_TRACE_EVENTS=1",
+                            *sorted(str(path) for path in (root / "src").glob("*.c")),
+                            "tests/mock_port.c", "tests/test_diag_frames.c", "-o", str(binary)],
+                           cwd=root, check=True, timeout=120)
+            data = subprocess.check_output([str(binary)], timeout=5)
+        header = (root / "include/gpib/gpib_types.h").read_text(encoding="utf-8")
+        kinds = re.findall(r"^\s*GPIB_TRC_(\w+)\b", header, re.MULTILINE)
+        frames = [gpib_log.parse(line) for line in data.splitlines()]
+        self.assertEqual([f["ev"] for f in frames], kinds * 2 + ["SNAPSHOT", "HEARTBEAT"])
+        ring = frames[:-2]
+        self.assertTrue(all(f["lost"] == 0 for f in ring))
+        self.assertEqual([f["seq"] for f in ring], list(range(ring[0]["seq"], ring[0]["seq"] + len(ring))))
+        self.assertEqual(frames[-2]["quiet_us"], 2**64 - 1)
+        self.assertEqual(frames[-2]["phase"], "FINDLSTN_PROBE")
+        self.assertEqual(frames[-2]["wait"], "NO_ACCEPTOR_CHECK")
+        self.assertEqual([f.get("dio") for f in ring if f["ev"] == "BUS"], [None, "0x000000FF"])
+
+    def test_ring_wrap_and_loss_domains(self):
+        frames = [
+            b"epoch=4 us=1 seq=18446744073709551614 lost=0 ev=RESULT",
+            b"epoch=4 us=2 ev=SNAPSHOT id=1",
+            b"epoch=4 us=3 seq=1 lost=2 ev=API_DROP client=3 drops=4294967295",
+            b"epoch=4 us=4 seq=2 lost=0 ev=EVENT_DROP queue=DF drops=8",
+            b"epoch=4 us=5 seq=3 lost=0 ev=SCPI_OVERFLOW depth=1 dropped=2",
+            b"epoch=4 us=6 seq=18446744073709551616 lost=0 ev=RESULT",
+            b"epoch=4 us=7 seq=5 lost=0 ev=RESULT",
+            b"epoch=4 us=8 seq=0 lost=0 ev=RESULT",
+            b"epoch=5 us=1 seq=3 lost=3 ev=RESULT",
+            b"epoch=5 us=2 seq=18446744073709551615 lost=18446744073709551611 ev=RESULT",
+            b"epoch=5 us=3 seq=0 lost=0 ev=RESULT",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "gpib.jsonl"
+            subprocess.run([sys.executable, gpib_log.__file__, "-", str(log)],
+                           input=b"".join(b"G1 " + line + b"\r\n" for line in frames),
+                           check=True, timeout=5)
+            data = [r["data"] for r in rows(log, len(frames))]
+        self.assertEqual(data[2]["drops"], 2**32 - 1)
+        self.assertEqual((data[3]["drops"], data[4]["dropped"]), (8, 2))
+        self.assertEqual(data[5]["ev"], "BAD_LINE")
+        self.assertEqual([i for i, d in enumerate(data) if "seq_restart" in d], [7])
+        self.assertEqual([d["observed_gap"] for d in data if "observed_gap" in d], [1])
+
+    def test_uint64_fields(self):
+        for key in ("epoch", "us", "seq", "lost"):
+            fields = dict(epoch=1, us=2, seq=3, lost=0)
+            fields[key] = 2**64
+            line = "G1 ev=RESULT " + " ".join(f"{k}={v}" for k, v in fields.items())
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                gpib_log.parse(line.encode("ascii"))
 
     def test_serial_hangup(self):
         with tempfile.TemporaryDirectory() as tmp:
