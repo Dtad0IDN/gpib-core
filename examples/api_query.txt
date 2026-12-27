@@ -1,0 +1,19 @@
+G1 epoch=1 us=0 seq=0 lost=0 ev=INIT a=0 b=0 c=1
+G1 epoch=1 us=0 seq=1 lost=0 ev=API_CONNECT client=2
+G1 epoch=1 us=0 seq=2 lost=0 ev=API_CLIENT client=2 session=3
+G1 epoch=1 us=0 seq=3 lost=0 ev=API_OPEN session=3 pad=6
+G1 epoch=1 us=0 seq=4 lost=0 ev=API_OWNER session=3 req=4
+G1 epoch=1 us=0 seq=5 lost=0 ev=API_QUEUE req=4 pad=6 op=QUERY
+G1 epoch=1 us=1 seq=6 lost=0 ev=API_START req=4 pad=6 op=QUERY
+G1 epoch=1 us=164 seq=7 lost=0 ev=API_RX req=4 pad=6 op=QUERY
+G1 epoch=1 us=294 seq=8 lost=0 ev=API_DONE req=4 pad=6 op=QUERY
+G1 epoch=1 us=294 seq=9 lost=0 ev=API_RELEASE req=4 pad=6 op=QUERY
+G1 epoch=1 us=294 seq=10 lost=0 ev=API_OWNER session=3 req=5
+G1 epoch=1 us=294 seq=11 lost=0 ev=API_QUEUE req=5 pad=6 op=QUERY
+G1 epoch=1 us=295 seq=12 lost=0 ev=API_START req=5 pad=6 op=QUERY
+G1 epoch=1 us=362 seq=13 lost=0 ev=API_RX req=5 pad=6 op=QUERY
+G1 epoch=1 us=2294 ev=SNAPSHOT id=1 reason=TIMEOUT fault=0 slot=0 gen=3 action=4 phase=DATA_RX sh=SIDS ah=ACRS ctrl=CSBS wait=DAV quiet_us=1903 bytes=0 uncertain=0 lines=4 drive=4 failed=0
+G1 epoch=1 us=2295 seq=14 lost=0 ev=API_FAIL req=5 status=0 reason=TIMEOUT visa_hint=0xBFFF0015
+G1 epoch=1 us=2295 seq=15 lost=0 ev=API_RELEASE req=5 pad=6 op=QUERY
+G1 epoch=1 us=2295 seq=16 lost=0 ev=API_CLOSE session=3 pad=6
+G1 epoch=1 us=2295 seq=17 lost=0 ev=API_DISCONNECT client=2

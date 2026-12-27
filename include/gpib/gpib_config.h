@@ -42,6 +42,40 @@
 #error "Unknown GPIB profile"
 #endif
 
+/* Controller application API. Pool storage belongs to gpib_api_t only.
+ * Zero disables the layer. DEVICE always omits it, including matrix builds. */
+#ifndef GPIB_CFG_API
+#define GPIB_CFG_API (GPIB_CFG_PROFILE != GPIB_PROFILE_COMPACT)
+#endif
+#if GPIB_CFG_API != 0 && GPIB_CFG_API != 1
+#error "GPIB_CFG_API must be 0 or 1"
+#endif
+#define GPIB_API_ENABLED (GPIB_CFG_API && GPIB_CFG_ROLE == GPIB_ROLE_CONTROLLER)
+#if GPIB_API_ENABLED
+#ifndef GPIB_CFG_API_CLIENTS
+#define GPIB_CFG_API_CLIENTS (GPIB_CFG_PROFILE == GPIB_PROFILE_H743 ? 8 : 2)
+#endif
+#ifndef GPIB_CFG_API_SESSIONS
+#define GPIB_CFG_API_SESSIONS (GPIB_CFG_PROFILE == GPIB_PROFILE_H743 ? 32 : 4)
+#endif
+#ifndef GPIB_CFG_API_REQUESTS
+#define GPIB_CFG_API_REQUESTS (GPIB_CFG_PROFILE == GPIB_PROFILE_H743 ? 64 : 8)
+#endif
+#ifndef GPIB_CFG_API_EVENTS
+#define GPIB_CFG_API_EVENTS 8 /* per client */
+#endif
+#ifndef GPIB_CFG_API_DATA_BYTES
+#define GPIB_CFG_API_DATA_BYTES (GPIB_CFG_PROFILE == GPIB_PROFILE_H743 ? 1024 : 256)
+#endif
+#if GPIB_CFG_API_CLIENTS < 1 || GPIB_CFG_API_CLIENTS > 255 || \
+    GPIB_CFG_API_SESSIONS < 1 || GPIB_CFG_API_SESSIONS > 255 || \
+    GPIB_CFG_API_REQUESTS < 1 || GPIB_CFG_API_REQUESTS > 255 || \
+    GPIB_CFG_API_EVENTS < 1 || GPIB_CFG_API_EVENTS > 255 || \
+    GPIB_CFG_API_DATA_BYTES < 1 || GPIB_CFG_API_DATA_BYTES > 65535
+#error "API pool capacities must be 1..255 and buffer size 1..65535"
+#endif
+#endif
+
 /* 3. Module E. Optional SCPI query surface is independent of logging. */
 #ifndef GPIB_CFG_SCPI_QUERIES
 #define GPIB_CFG_SCPI_QUERIES 0

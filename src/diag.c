@@ -2,6 +2,29 @@
 #include "gpib_internal.h"
 #include "message_internal.h"
 #include "gpib/gpib_diag.h"
+#include "gpib/gpib_api.h"
+
+#if GPIB_API_ENABLED
+/* Advisory conversion only. Native status + reason are preserved. */
+uint32_t gpib_api_visa_hint(gpib_status_t st, gpib_term_reason_t why) {
+    if (why == GPIB_TERM_TIMEOUT) return UINT32_C(0xBFFF0015);
+    if (why == GPIB_TERM_CANCELED || why == GPIB_TERM_SHUTDOWN) return UINT32_C(0xBFFF0030);
+    if (why == GPIB_TERM_NO_ACCEPTOR) return UINT32_C(0xBFFF005F);
+    switch (st) {
+    case GPIB_INVALID_ARGUMENT: return UINT32_C(0xBFFF0078);
+    case GPIB_INVALID_HANDLE: return UINT32_C(0xBFFF000E);
+    case GPIB_BUSY_RESOURCES: return UINT32_C(0xBFFF0072);
+    case GPIB_UNSUPPORTED: return UINT32_C(0xBFFF0067);
+    case GPIB_NOT_CIC: return UINT32_C(0xBFFF0060);
+    case GPIB_OK:
+        if (why == GPIB_TERM_COMPLETED || why == GPIB_TERM_NONE) return 0;
+        break;
+    default: break;
+    }
+    return UINT32_C(0xBFFF003E);
+}
+
+#endif
 
 /* A reply is tagged by the caller. Never issue destructive status queries
  * from the monitor and never interpret untagged measurement payloads. */
@@ -173,13 +196,22 @@ static const char *const names[] = {
     "ACK_REJECT", "MBX_WAIT", "MBX_RESUME", "DETACH_WAIT", "DETACH_RESUME", "RX_NEED_BUFFER", "EVENT_DROP",
     "MSG_IN", "MSG_UNIT", "MSG_OUT", "MSG_WAIT", "MSG_FIFO",
     "MSG_REG", "SCPI_ERROR", "SCPI_OVERFLOW", "MSG_REJECT",
-    "REMOTE_SCPI", "REMOTE_ESR", "REMOTE_STB", "REMOTE_ESE", "REMOTE_SRE"
+    "REMOTE_SCPI", "REMOTE_ESR", "REMOTE_STB", "REMOTE_ESE", "REMOTE_SRE",
+#if GPIB_API_ENABLED
+    "API_CONNECT", "API_DISCONNECT", "API_OPEN", "API_CLOSE", "API_LOCK",
+    "API_QUEUE", "API_START", "API_RX", "API_DONE", "API_RELEASE",
+    "API_REJECT", "API_FAIL", "API_DROP",
+    "API_CLIENT", "API_OWNER", "API_WAIT", "API_LATE"
+#define LAST_EVENT GPIB_TRC_API_LATE
+#else
+#define LAST_EVENT GPIB_TRC_REMOTE_SRE
+#endif
 };
 static const char *const reasons[] = {
     "NONE", "COMPLETED", "NOT_STARTED", "CANCELED", "SHUTDOWN", "FAULT",
     "PHASE_INTERRUPTED", "TIMEOUT", "IFC", "NO_ACCEPTOR"
 };
-_Static_assert(sizeof(names)/sizeof(*names) == GPIB_TRC_REMOTE_SRE + 1u, "trace names");
+_Static_assert(sizeof(names)/sizeof(*names) == LAST_EVENT + 1u, "trace names");
 _Static_assert(sizeof(reasons)/sizeof(*reasons) == GPIB_TERM_NO_ACCEPTOR + 1u, "reasons");
 
 static const char *const phases[] = {
@@ -290,7 +322,7 @@ static void snapshot(struct line *l, const gpib_diag_report_t *r) {
 /* VPP-4.3 status hints only. A bus timeout cannot prove host viRead timed out. */
 static void event(struct line *l, uint16_t k, uint16_t a, uint16_t b, uint32_t c) {
     str(l, " ev=");
-    str(l, k <= GPIB_TRC_REMOTE_SRE ? names[k] : names[0]);
+    str(l, k <= LAST_EVENT ? names[k] : names[0]);
     switch (k) {
 #if GPIB_CFG_DIAG_LEVEL >= 3
     case GPIB_TRC_EDGE: {
@@ -304,6 +336,44 @@ static void event(struct line *l, uint16_t k, uint16_t a, uint16_t b, uint32_t c
         str(l, " cause=");
         str(l, why < sizeof(why_names)/sizeof(*why_names) ? why_names[why] : "UNKNOWN");
         num(l, " dwell_us=", c);
+        break;
+    }
+#endif
+#if GPIB_API_ENABLED
+    case GPIB_TRC_API_CLIENT: case GPIB_TRC_API_OWNER:
+        num(l, k == GPIB_TRC_API_CLIENT ? " client=" : " session=", ((uint32_t)b << 16) | a);
+        num(l, k == GPIB_TRC_API_CLIENT ? " session=" : " req=", c);
+        break;
+    case GPIB_TRC_API_CONNECT: case GPIB_TRC_API_DISCONNECT: case GPIB_TRC_API_DROP:
+        num(l, " client=", c);
+        break;
+    case GPIB_TRC_API_OPEN: case GPIB_TRC_API_CLOSE: case GPIB_TRC_API_LOCK:
+        num(l, " session=", c);
+        num(l, " pad=", a);
+        if (k == GPIB_TRC_API_LOCK) num(l, " locked=", b);
+        break;
+    case GPIB_TRC_API_REJECT:
+        num(l, " tag=", c);
+        num(l, " status=", a);
+        hex32(l, " visa_hint=", gpib_api_visa_hint((gpib_status_t)a, GPIB_TERM_NONE));
+        break;
+    case GPIB_TRC_API_FAIL:
+        num(l, " req=", c);
+        num(l, " status=", a);
+        str(l, " reason=");
+        str(l, b <= GPIB_TERM_NO_ACCEPTOR ? reasons[b] : "UNKNOWN");
+        hex32(l, " visa_hint=", gpib_api_visa_hint((gpib_status_t)a, (gpib_term_reason_t)b));
+        break;
+    case GPIB_TRC_API_QUEUE: case GPIB_TRC_API_START: case GPIB_TRC_API_RX:
+    case GPIB_TRC_API_DONE: case GPIB_TRC_API_RELEASE: case GPIB_TRC_API_LATE:
+    case GPIB_TRC_API_WAIT: {
+        static const char *const ops[] = {
+            "WRITE", "READ", "QUERY", "STB", "CLEAR", "TRIGGER", "REMOTE", "LOCAL", "FIND"
+        };
+        num(l, " req=", c);
+        num(l, " pad=", a);
+        str(l, " op=");
+        str(l, b < sizeof(ops)/sizeof(ops[0]) ? ops[b] : "UNKNOWN");
         break;
     }
 #endif

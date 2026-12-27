@@ -10,7 +10,9 @@ import time
 
 VISA = {0: "VI_SUCCESS", 0xBFFF0015: "VI_ERROR_TMO",
         0xBFFF0030: "VI_ERROR_ABORT", 0xBFFF005F: "VI_ERROR_NLISTENERS",
-        0xBFFF0060: "VI_ERROR_NCIC"}
+        0xBFFF0060: "VI_ERROR_NCIC", 0xBFFF000E: "VI_ERROR_INV_OBJECT",
+        0xBFFF003E: "VI_ERROR_IO", 0xBFFF0067: "VI_ERROR_NSUP_OPER",
+        0xBFFF0072: "VI_ERROR_RSRC_BUSY", 0xBFFF0078: "VI_ERROR_INV_PARAMETER"}
 
 
 def visa_fields(value):
@@ -60,6 +62,8 @@ def parse(line):
                 raise ValueError(key)
     if fields["ev"] == "VISA":
         fields.update(visa_fields(int(str(fields["visa_status"]), 0)))
+    if fields["ev"] in ("API_FAIL", "API_REJECT") and "visa_hint" in fields:
+        fields["visa_hint_name"] = VISA.get(int(str(fields["visa_hint"]), 0), "UNKNOWN")
     return fields
 
 
