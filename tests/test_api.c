@@ -18,11 +18,11 @@ static void pump(unsigned n) {
     for (unsigned i = 0; i < n; ++i) REQUIRE(gpib_api_process(&api) == GPIB_OK);
 }
 
-static void start(void) {
+static void start_controller(bool system_controller) {
     vbus_init(&bus);
     vbus_attach_as(&bus, 0);
     oracle_init(&peer, &bus, 0, 6);
-    gpib_init_params_t ip = { .port = &peer.base, .system_controller = true,
+    gpib_init_params_t ip = { .port = &peer.base, .system_controller = system_controller,
         .own_address = { .primary = 5 } };
     REQUIRE(gpib_init(&dut, &ip) == GPIB_OK);
     REQUIRE(gpib_start(&dut) == GPIB_OK);
@@ -30,6 +30,10 @@ static void start(void) {
     REQUIRE(gpib_api_connect(&api, &c) == GPIB_OK);
     REQUIRE(gpib_api_open(&api, c, addr, &s) == GPIB_OK);
     pump(140);
+}
+
+static void start(void) {
+    start_controller(true);
 }
 
 static void stop(void) {
@@ -385,6 +389,34 @@ static void shutdown_and_reuse(void) {
     stop();
 }
 
+/* Model a scheduler pause after the last TX byte is accounted, before
+ * the API submits the receive phase. No extra bus traffic is allowed. */
+static bool paused_after_tx;
+static uint64_t delayed_clock(void *user) {
+    oracle_peer_t *p = user;
+    if (!paused_after_tx && p->rx_len && dut.action.state == GPIB_ACTION_RESULT_ACCOUNTED) {
+        paused_after_tx = true;
+        p->now_us += 1000;
+    }
+    return p->now_us;
+}
+
+static void query_deadline_between_phases(void) {
+    start();
+    paused_after_tx = false;
+    peer.base.now_us = delayed_clock;
+    gpib_request_id_t id;
+    REQUIRE(gpib_api_set_attribute(&api, s, GPIB_ATTR_TIMEOUT_MS, 1) == GPIB_OK);
+    REQUIRE(gpib_api_query(&api, s, "?", 1, &id) == GPIB_OK);
+    gpib_api_result_t r = wait_for(s, id, GPIB_TERM_TIMEOUT);
+    CHECK(paused_after_tx && r.written == 1 && !r.length && !r.data);
+    CHECK(peer.n_cmds == 3 && peer.rx_len == 1 && peer.rx[0] == '?');
+    gpib_api_info_t info;
+    REQUIRE(gpib_api_inspect(&api, s, id, &info) == GPIB_OK);
+    CHECK(!info.receiving && r.elapsed_us >= 1000);
+    stop();
+}
+
 static void deadlines(void) {
     gpib_request_id_t id;
     gpib_api_info_t info;
@@ -421,6 +453,109 @@ static void deadlines(void) {
 #endif
 }
 
+static void emergency_queue(void) {
+    start();
+    gpib_request_id_t id;
+    gpib_api_report_t report;
+    REQUIRE(gpib_api_query(&api, s, "?", 1, &id) == GPIB_OK);
+    REQUIRE(gpib_emergency_stop(&dut) == GPIB_OK);
+    pump(2);
+    gpib_api_result_t r = wait_for(s, id, GPIB_TERM_FAULT);
+    CHECK(!r.written && !r.length && !peer.n_cmds);
+    CHECK(r.visa_hint == UINT32_C(0xBFFF003E));
+    REQUIRE(gpib_api_diag(&api, &report) == GPIB_OK);
+    CHECK(report.first_failed == id && report.first_reason == GPIB_TERM_FAULT);
+    CHECK(report.failed == 1 && !report.canceled && !report.timed_out);
+    REQUIRE(gpib_api_disconnect(&api, c) == GPIB_OK);
+    REQUIRE(gpib_api_deinit(&api) == GPIB_OK);
+    REQUIRE(gpib_deinit(&dut) == GPIB_OK);
+}
+
+static void preserve_result(void) {
+    start();
+    gpib_request_id_t id;
+    const uint8_t bytes[] = { 0xa5 };
+    oracle_arm_reply(&peer, bytes, sizeof(bytes), true);
+    REQUIRE(gpib_api_read(&api, s, &id) == GPIB_OK);
+    wait_for(s, id, GPIB_TERM_COMPLETED);
+    REQUIRE(gpib_request_shutdown(&dut) == GPIB_OK);
+    pump(2);
+    REQUIRE(gpib_deinit(&dut) == GPIB_BUSY_RESOURCES);
+    gpib_status_info_t st;
+    REQUIRE(gpib_query_status(&dut, &st) == GPIB_OK);
+    CHECK(st.last_busy_reason == GPIB_BUSY_PROTOCOL_OWNER);
+    gpib_api_result_t r;
+    REQUIRE(gpib_api_poll(&api, s, id, &r) == GPIB_OK);
+    CHECK(r.length == 1 && r.data && r.data[0] == 0xa5);
+    REQUIRE(gpib_api_release(&api, s, id) == GPIB_OK);
+    REQUIRE(gpib_api_disconnect(&api, c) == GPIB_OK);
+    CHECK(gpib_deinit(&dut) == GPIB_BUSY_RESOURCES);
+    REQUIRE(gpib_api_deinit(&api) == GPIB_OK);
+    REQUIRE(gpib_deinit(&dut) == GPIB_OK);
+}
+
+/* Smallest supported configuration has just one of each resource. */
+static void capacity_and_reconnect(void) {
+    gpib_client_t clients[GPIB_CFG_API_CLIENTS], extra;
+    gpib_session_t sessions[GPIB_CFG_API_SESSIONS], next;
+    gpib_request_id_t id;
+    gpib_api_report_t d;
+    start();
+    clients[0] = c;
+    sessions[0] = s;
+    for (size_t i = 1; i < GPIB_CFG_API_CLIENTS; ++i)
+        REQUIRE(gpib_api_connect(&api, &clients[i]) == GPIB_OK);
+    CHECK(gpib_api_connect(&api, &extra) == GPIB_BUSY_RESOURCES);
+    for (size_t i = 1; i < GPIB_CFG_API_SESSIONS; ++i)
+        REQUIRE(gpib_api_open(&api, c, addr, &sessions[i]) == GPIB_OK);
+    CHECK(gpib_api_open(&api, c, addr, &next) == GPIB_BUSY_RESOURCES);
+    REQUIRE(gpib_api_lock(&api, s) == GPIB_OK);
+    REQUIRE(gpib_api_write(&api, s, "X", 1, &id) == GPIB_OK);
+    REQUIRE(gpib_api_disconnect(&api, c) == GPIB_OK);
+    REQUIRE(gpib_api_diag(&api, &d) == GPIB_OK);
+    CHECK(!d.sessions && !d.locks && !d.ready && !d.queued && !d.active);
+    CHECK(d.rejected == 2 && d.canceled == 1 && d.clients == GPIB_CFG_API_CLIENTS - 1);
+    REQUIRE(gpib_api_connect(&api, &c) == GPIB_OK);
+    REQUIRE(gpib_api_open(&api, c, addr, &s) == GPIB_OK);
+    CHECK(c != clients[0] && s != sessions[0]);
+    CHECK(gpib_api_abort(&api, s, id) == GPIB_INVALID_HANDLE);
+    REQUIRE(gpib_api_lock(&api, s) == GPIB_OK);
+    pump(10);
+    CHECK(!peer.n_cmds && !peer.rx_len);
+    for (size_t i = 1; i < GPIB_CFG_API_CLIENTS; ++i)
+        REQUIRE(gpib_api_disconnect(&api, clients[i]) == GPIB_OK);
+    stop();
+}
+
+static void attributes_and_cic(void) {
+    static const struct {
+        gpib_api_attr_t key;
+        uint32_t valid, invalid;
+    } attrs[] = {
+        { GPIB_ATTR_READ_LIMIT, GPIB_CFG_API_DATA_BYTES, GPIB_CFG_API_DATA_BYTES + 1u },
+        { GPIB_ATTR_SEND_TERM, GPIB_SEND_NULL, GPIB_SEND_NULL + 1u },
+        { GPIB_ATTR_STOP_COND, GPIB_STOP_DAB, GPIB_STOP_DAB + 1u },
+        { GPIB_ATTR_STOP_DAB, 255, 256 }
+    };
+    start_controller(false);
+    uint32_t value = 0;
+    for (size_t i = 0; i < sizeof(attrs)/sizeof(attrs[0]); ++i) {
+        REQUIRE(gpib_api_set_attribute(&api, s, attrs[i].key, attrs[i].valid) == GPIB_OK);
+        CHECK(gpib_api_set_attribute(&api, s, attrs[i].key, attrs[i].invalid) == GPIB_INVALID_ARGUMENT);
+        REQUIRE(gpib_api_get_attribute(&api, s, attrs[i].key, &value) == GPIB_OK);
+        CHECK(value == attrs[i].valid);
+    }
+    CHECK(gpib_api_set_attribute(&api, s, (gpib_api_attr_t)99, 1) == GPIB_INVALID_ARGUMENT);
+    CHECK(gpib_api_get_attribute(&api, s, (gpib_api_attr_t)99, &value) == GPIB_INVALID_ARGUMENT);
+    gpib_request_id_t id;
+    REQUIRE(gpib_api_query(&api, s, "?", 1, &id) == GPIB_OK);
+    gpib_api_result_t r = wait_for(s, id, GPIB_TERM_NOT_STARTED);
+    CHECK(r.terminal.status == GPIB_NOT_CIC && r.visa_hint == UINT32_C(0xBFFF0060));
+    CHECK(!r.written && !r.length && !peer.n_cmds);
+    REQUIRE(gpib_api_release(&api, s, id) == GPIB_OK);
+    stop();
+}
+
 static void churn(void) {
     start();
     gpib_request_id_t id, prev = 0;
@@ -450,7 +585,12 @@ void suite_api(void) {
     tagged_queries();
     shutdown_and_reuse();
     deadlines();
+    query_deadline_between_phases();
     churn();
+    emergency_queue();
+    preserve_result();
+    capacity_and_reconnect();
+    attributes_and_cic();
 }
 #else
 void suite_api(void) {

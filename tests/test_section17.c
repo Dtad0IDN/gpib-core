@@ -522,7 +522,34 @@ static void aborted(void) {
     stop(&dut);
 }
 
+/* Neither stop is a deadline. Test before the first transaction and
+ * in the quiet interval with an outstanding SETADD cleanup obligation. */
+static void stop_between_actions(void) {
+    for (unsigned mode=0;mode<4;++mode) {
+        fixture(false);
+        gpib_protocol_plan_t p={.kind=GPIB_SETADD,.addresses=targets,.count=1};
+        gpib_protocol_t j;
+        REQUIRE(gpib_protocol_start(&dut,&j,&p)==GPIB_OK);
+        if (mode & 2u) {
+            for (unsigned i=0;i<200 && !j.delay;++i)
+                REQUIRE(gpib_protocol_step(&j)==GPIB_NO_RESULT);
+            REQUIRE(j.delay && j.cleanup && !j.pending);
+        }
+        size_t commands_before=peer.n_cmds;
+        bool fault=(mode & 1u)!=0;
+        REQUIRE((fault ? gpib_emergency_stop(&dut) : gpib_request_shutdown(&dut))==GPIB_OK);
+        REQUIRE(gpib_process(&dut)==GPIB_OK);
+        REQUIRE(gpib_deinit(&dut)==GPIB_BUSY_RESOURCES);
+        CHECK(dut.last_busy_reason==GPIB_BUSY_PROTOCOL_OWNER);
+        CHECK(drive(&j)==GPIB_PORT_ERROR && j.error==GPIB_PROTO_ABORTED);
+        CHECK(j.reason==(fault ? GPIB_TERM_FAULT : GPIB_TERM_SHUTDOWN));
+        CHECK(peer.n_cmds==commands_before && j.cleanup==((mode & 2u)!=0));
+        REQUIRE(gpib_deinit(&dut)==GPIB_OK);
+    }
+}
+
 void suite_section17(void) {
+    stop_between_actions();
     reset_group();
     polls();
     passctl();

@@ -549,7 +549,7 @@ static gpib_status_t collect(gpib_api_t *a) {
         if (r->info.operation == GPIB_API_QUERY && t.reason == GPIB_TERM_COMPLETED &&
             t.status == GPIB_OK && !t.last_byte_uncertain) {
             if (r->info.cancel_pending) stop_slot(a, r, GPIB_TERM_CANCELED);
-            else if (a->ctx->lifecycle != GPIB_LC_RUNNING) stop_slot(a, r, GPIB_TERM_SHUTDOWN);
+            else if (a->ctx->lifecycle != GPIB_LC_RUNNING) stop_slot(a, r, gpib_shutdown_reason(a->ctx));
             else if (gpib_deadline_due(clock_us(a), r->info.deadline_us))
                 stop_slot(a, r, GPIB_TERM_TIMEOUT);
             else {
@@ -594,7 +594,7 @@ gpib_status_t gpib_api_process(gpib_api_t *a) {
             continue;
         }
         if (r->info.state != GPIB_API_QUEUED) continue;
-        if (a->ctx->lifecycle != GPIB_LC_RUNNING) stop_slot(a, r, GPIB_TERM_SHUTDOWN);
+        if (a->ctx->lifecycle != GPIB_LC_RUNNING) stop_slot(a, r, gpib_shutdown_reason(a->ctx));
         else if (gpib_deadline_due(now, r->info.deadline_us)) stop_slot(a, r, GPIB_TERM_TIMEOUT);
         else {
 #if GPIB_CFG_QUEUE_WARN_US > 0

@@ -65,6 +65,49 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual([f["sent"] for f in frames if f["ev"] == "MSG_OUT"], [0, 1, 3])
         self.assertEqual(frames[-1]["stb"], 0)
 
+    def test_bad_control_frame_keeps_receiver_and_sequence_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "gpib.jsonl"
+            sample = (b"G1 epoch=3 us=1 seq=7 lost=0 ev=RESULT\n"
+                      b"G1 epoch=3 us=2 ev=HEARTBEAT seq=bad\n"
+                      b"G1 epoch=3 us=3 ev=SNAPSHOT seq=99 lost=0\n"
+                      b"G1 epoch=3 us=4 ev=HEARTBEAT lost=1\n"
+                      b"G1 epoch=3 us=5 ev=HEARTBEAT\n"
+                      b"G1 epoch=3 us=6 seq=8 lost=0 ev=RESULT\n"
+                      b"G1 epoch=3 us=7 seq=9")
+            subprocess.run([sys.executable, gpib_log.__file__, "-", str(log)],
+                           input=sample, check=True, timeout=5)
+            data = [r["data"] for r in rows(log, 7)]
+            self.assertEqual([d["ev"] for d in data],
+                             ["RESULT", "BAD_LINE", "BAD_LINE", "BAD_LINE",
+                              "HEARTBEAT", "RESULT", "TRUNCATED"])
+            self.assertNotIn("seq_restart", data[5])
+            self.assertNotIn("observed_gap", data[5])
+
+    def test_serial_hangup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "gpib.jsonl"
+            master, slave = pty.openpty()
+            task = subprocess.Popen([sys.executable, gpib_log.__file__,
+                                     os.ttyname(slave), str(log)], stderr=subprocess.PIPE)
+            try:
+                rows(log, 1)
+                os.write(master, b"G1 epoch=7 us=1 ev=HEARTBEAT\n")
+                rows(log, 2)
+                os.close(master)
+                master = None
+                _, err = task.communicate(timeout=5)
+                self.assertNotEqual(task.returncode, 0)
+                self.assertNotIn(b"Traceback", err)
+                self.assertEqual(rows(log, 3)[2]["data"]["ev"], "DISCONNECTED")
+            finally:
+                if task.poll() is None:
+                    task.kill()
+                    task.communicate()
+                if master is not None:
+                    os.close(master)
+                os.close(slave)
+
     def test_serial(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "gpib.jsonl"

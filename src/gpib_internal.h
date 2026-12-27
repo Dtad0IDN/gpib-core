@@ -31,6 +31,12 @@ static inline bool gpib_deadline_due(uint64_t now, uint64_t deadline) {
     return deadline != 0 && now - deadline < (UINT64_C(1) << 63);
 }
 
+/* For work without a pending core transaction, after leaving RUNNING.
+ * The fault latch survives the transition from STOPPING to DRAINING. */
+static inline gpib_term_reason_t gpib_shutdown_reason(const gpib_context_t *ctx) {
+    return ctx->fault_latched ? GPIB_TERM_FAULT : GPIB_TERM_SHUTDOWN;
+}
+
 /* Instance identity manager (R14/REQ-072). */
 gpib_status_t gpib_epoch_next(uint64_t *out);
 

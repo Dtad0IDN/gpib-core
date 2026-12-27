@@ -151,7 +151,8 @@ gpib_status_t gpib_process(gpib_context_t *ctx);
 
 /**
  * Non-blocking teardown; BUSY_RESOURCES until the ledger is drained and the
- * port is provably detached (REQ-076, R16).
+ * port is provably detached (REQ-076, R16). Finish any active composite
+ * protocol or disconnect clients and detach the API before deinit.
  */
 gpib_status_t gpib_deinit(gpib_context_t *ctx);
 

@@ -4,6 +4,8 @@
 
 **gpib-core** is a portable C11 library for building a GPIB controller or instrument on a microcontroller. It implements IEEE 488.1 interface state machines, IEEE 488.2 controller operations and an optional instrument message processor (Module E). The core uses no heap and advances in bounded steps through `gpib_process()`.
 
+**R31** fixes recovery after interrupted serial polls, protects unread [controller API](include/gpib/gpib_api.h) results during shutdown and hardens the Linux telemetry receiver. Rebuild all modules together. See the [audit and test commands](docs/GPIB_R31_RU.md) in Russian.
+
 **R28** adds parser diagnostics, message and error queue statistics, and status register snapshots. Start with [role and memory settings](include/gpib/gpib_config.h), the [public API](include/gpib/gpib.h) or the [port contract](include/gpib/gpib_port.h).
 
 ## Build and run the host tests

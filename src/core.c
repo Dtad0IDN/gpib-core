@@ -387,6 +387,11 @@ gpib_status_t gpib_deinit(gpib_context_t *ctx) {
         if (gpib_ledger_unacked(ctx) != 0) {
             return busy(ctx, GPIB_BUSY_UNACK_RESULTS);
         }
+        /* The API may still own results after both core ACKs. Wiping the
+         * epoch here would invalidate its handles and prevent detaching. */
+        if (ctx->line.protocol_busy) {
+            return busy(ctx, GPIB_BUSY_PROTOCOL_OWNER);
+        }
         if (!ctx->port->safe_detached(ctx->port->user)) {
             return busy(ctx, GPIB_BUSY_PORT_TEARDOWN_PENDING);
         }

@@ -441,7 +441,9 @@ gpib_status_t gpib_protocol_step(gpib_protocol_t *j) {
         gpib_deadline_due(now, j->plan.deadline_us))) {
         j->error = GPIB_PROTO_ABORTED;
         j->reason = interrupted ? GPIB_TERM_IFC :
-                    j->cancel ? GPIB_TERM_CANCELED : GPIB_TERM_TIMEOUT;
+                    j->cancel ? GPIB_TERM_CANCELED :
+                    ctx->lifecycle != GPIB_LC_RUNNING ? gpib_shutdown_reason(ctx) :
+                    GPIB_TERM_TIMEOUT;
         return finish(j, GPIB_PORT_ERROR);
     }
     if (j->delay) {

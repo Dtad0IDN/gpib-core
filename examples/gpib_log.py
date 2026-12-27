@@ -3,6 +3,7 @@ Use record_visa() in the host process that actually calls VISA.
 """
 import argparse
 import datetime
+import errno
 import json
 import os
 import sys
@@ -56,7 +57,11 @@ def parse(line):
     for key in ("epoch", "us"):
         if not isinstance(fields.get(key), int):
             raise ValueError(key)
-    if fields["ev"] not in ("HEARTBEAT", "SNAPSHOT"):
+    if fields["ev"] in ("HEARTBEAT", "SNAPSHOT"):
+        # Out-of-band frames never advance the trace ring cursor.
+        if "seq" in fields or "lost" in fields:
+            raise ValueError("unexpected ring fields")
+    else:
         for key in ("seq", "lost"):
             if not isinstance(fields.get(key), int):
                 raise ValueError(key)
@@ -67,15 +72,23 @@ def parse(line):
     return fields
 
 
-def receive(src, fd, echo=False):
+def receive(src, fd, echo=False, *, serial=False):
     buf = bytearray()
     discard = False
     previous = None
     while True:
-        chunk = os.read(src, 4096)
+        try:
+            chunk = os.read(src, 4096)
+        except OSError as exc:
+            if not serial or exc.errno not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                raise
+            chunk = b""  # A disconnected TTY can report EOF or an I/O error.
         if not chunk:
             if buf or discard:
                 append(fd, "receiver", {"ev": "TRUNCATED"})
+            if serial:
+                append(fd, "receiver", {"ev": "DISCONNECTED"})
+                raise SystemExit("GPIB serial port disconnected")
             return
         for byte in chunk:
             if byte != 10:
@@ -135,9 +148,14 @@ def main():
                 termios.tcsetattr(port, termios.TCSANOW, cfg)
                 os.set_blocking(port, True)
                 append(fd, "receiver", {"ev": "OPEN", "baud": args.baud})
-                receive(port, fd, args.echo)
+                receive(port, fd, args.echo, serial=True)
             finally:
-                termios.tcsetattr(port, termios.TCSANOW, old)
+                try:
+                    termios.tcsetattr(port, termios.TCSANOW, old)
+                except termios.error as exc:
+                    # A hung-up port may no longer support restoring its mode.
+                    if exc.args[0] not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                        raise
         finally:
             os.close(port)
     finally:

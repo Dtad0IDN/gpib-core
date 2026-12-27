@@ -58,6 +58,7 @@ static void reset_ah(struct gpib_context *ctx) {
 }
 
 static void reset_ifc_handshake(struct gpib_context *ctx) {
+    ctx->line.poll_cleanup = false;
     ctx->line.empty_wait = false;
     gpib_sh_init(&ctx->line.sh);
     ctx->line.sh.require_dac_low = true;
@@ -333,6 +334,16 @@ void gpib_lineexec_begin(struct gpib_context *ctx) {
     if (!ctx->line.tcs) reset_ah(ctx);
     ctx->line.n_post = 0;
     ctx->line.post_pos = 0;
+    /* A canceled/timed-out poll can leave every instrument in SPMS.
+     * Recover on the next structured data setup under ATN, never by
+     * driving after cancellation or rewriting a raw command stream.
+     * These setups have room for SPD in the selected-command budget. */
+    if (ctx->line.poll_cleanup &&
+        (tr->kind == GPIB_REQ_WRITE || tr->kind == GPIB_REQ_WRITE_MANY ||
+         tr->kind == GPIB_REQ_SEND || tr->kind == GPIB_REQ_SEND_SETUP ||
+         tr->kind == GPIB_REQ_READ || tr->kind == GPIB_REQ_RECEIVE ||
+         tr->kind == GPIB_REQ_RECEIVE_SETUP || tr->kind == GPIB_REQ_TCT))
+        c[n++] = GPIB_SPD_BYTE;
     if (tr->kind == GPIB_REQ_TCT) {
         /* Pass control: address the target controller as talker, then TCT.
          * No data phase: the action completes when the prologue is sent. */
@@ -596,6 +607,7 @@ static void address_atn(struct gpib_context *ctx) {
 
 static void feed_self_addressing(struct gpib_context *ctx, uint8_t raw) {
     gpib_ifcmd_t cmd = gpib_decode_atn_byte(raw);
+    if (cmd.cls == GPIB_CMD_SPD) ctx->line.poll_cleanup = false;
     address_atn(ctx);
     address_step(ctx, true, false, &cmd);
 }
@@ -666,6 +678,11 @@ static void sh_phase(struct gpib_context *ctx, const gpib_line_snap_t *snap,
      * on DIO with DAV asserted. This also covers raw SEND COMMAND. */
     ctx->line.send_tct = cacs_role && out.dav_requested && *pos < len &&
                          bytes[*pos] == GPIB_TCT_BYTE;
+    /* One listener may have latched SPE before collective DAC. */
+    if (cacs_role && out.dav_requested && *pos < len && bytes[*pos] == GPIB_SPE_BYTE &&
+        (tr_kind(ctx) == GPIB_REQ_SPOLL || tr_kind(ctx) == GPIB_REQ_ALLSPOLL ||
+         tr_kind(ctx) == GPIB_REQ_FINDRQS))
+        ctx->line.poll_cleanup = true;
     if (out.byte_accepted) {
         (*pos)++;
         if (cacs_role) {
@@ -1236,7 +1253,8 @@ static void sr_round_eval(struct gpib_context *ctx) {
     gpib_sr_in_t sin;
     gpib_sr_out_t sout;
     sin.rsv = ctx->device_rsv;
-    sin.spas = (ctx->line.tk.state == GPIB_T_SPAS);
+    /* A controller in standby cannot be the target of its own poll. */
+    sin.spas = ctx->line.ctrl.main == GPIB_C_CIDS && ctx->line.tk.state == GPIB_T_SPAS;
     gpib_sr_step(&ctx->sr, &sin, &sout);
     MON_EDGE(ctx, SR, sr.state, sout.rqs ? GPIB_WHY_SERIAL_POLL :
         sin.rsv ? GPIB_WHY_RSV : GPIB_WHY_REQUEST_CLEARED);
@@ -1456,13 +1474,13 @@ static void dev_wait_step(struct gpib_context *ctx,
     }
     /* Serial poll answer: when the talker is in SPAS (SPE armed us) the
      * next byte we source is the STB with RQS --- before any user supply. */
-    if (!snap->atn && ctx->line.tk.state == GPIB_T_SPAS &&
+    if (ctx->line.ctrl.main == GPIB_C_CIDS && !snap->atn && ctx->line.tk.state == GPIB_T_SPAS &&
         !ctx->spas_tx_active) {
         ctx->spas_tx_active = true;
         sh_reset(ctx);
     }
     if (ctx->spas_tx_active &&
-        (ctx->line.tk.state != GPIB_T_SPAS || snap->atn)) {
+        (ctx->line.ctrl.main != GPIB_C_CIDS || ctx->line.tk.state != GPIB_T_SPAS || snap->atn)) {
         /* D01 (final audit): the poll was INTERRUPTED mid-STB (ATN steal,
          * IFC, UNT or takeover -- the talker left SPAS without the byte
          * being accepted, or ATN is asserted and the SPAS branch below

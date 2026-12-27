@@ -47,7 +47,8 @@ typedef enum gpib_busy_reason {
     GPIB_BUSY_NONE = 0,
     GPIB_BUSY_UNACK_RESULTS,
     GPIB_BUSY_STOP_TRANSITION_PENDING,
-    GPIB_BUSY_PORT_TEARDOWN_PENDING
+    GPIB_BUSY_PORT_TEARDOWN_PENDING,
+    GPIB_BUSY_PROTOCOL_OWNER /* API attached or composite protocol still active */
 } gpib_busy_reason_t;
 
 /* Terminal reason of a block/transaction result, kept separate from status. */

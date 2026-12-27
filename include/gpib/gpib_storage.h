@@ -32,7 +32,8 @@
 #include "gpib/gpib_types.h"
 
 enum {
-    /* MTA + SAD + UNL + listener pairs + selected command. */
+    /* MTA + SAD + UNL + listener pairs + selected command, or
+     * SPD + MTA + SAD + UNL + listener pairs after an interrupted poll. */
     GPIB_SETUP_BYTES = GPIB_CFG_MAX_LISTENERS < 2
                            ? 6 : 4 + 2 * GPIB_CFG_MAX_LISTENERS
 };
@@ -42,7 +43,7 @@ enum {
  * layout-affecting knobs. Bump the seed on storage layout changes,
  * including changes that do not alter sizeof(struct gpib_context). */
 #define GPIB_STORAGE_FINGERPRINT \
-    (0x4750494Cu ^ ((uint32_t)GPIB_CFG_MESSAGE_BYTES * 0x7F4A7C15u) ^ \
+    (0x4750494Du ^ ((uint32_t)GPIB_CFG_MESSAGE_BYTES * 0x7F4A7C15u) ^ \
      ((uint32_t)GPIB_CFG_ERROR_DEPTH * 0x27D4EB2Du) ^ ((uint32_t)GPIB_CFG_SCPI_QUERIES << 30) ^ \
      ((uint32_t)(GPIB_CFG_DIAG_LEVEL) * 0x85EBCA69u) ^ ((uint32_t)(GPIB_CFG_ROLE) * 0x9E3779B9u) ^ \
      ((uint32_t)(GPIB_CFG_MAX_OPERATIONS) * 0x85EBCA6Bu) ^ \
@@ -227,6 +228,7 @@ struct gpib_context {
         bool ifc_rose; /* do not expire T8 on the snapshot before this edge */
         bool srq_pending; /* sticky assertion from snapshot or IRQ */
         bool empty_wait;  /* qualifying passive handshake lines in SDYS */
+        bool poll_cleanup; /* controller SPE offered, SPD not yet accepted */
         gpib_sh_t sh;
         gpib_ah_t ah;
         gpib_addr_engine_t addr;

@@ -440,7 +440,52 @@ static void invalid_requests(void) {
     stop();
 }
 
+/* Abort with SPE on the wire and the instrument still addressed.
+ * A following read must get the reply, and a write must not be followed
+ * by an unsolicited status byte while the controller is in standby. */
+static void interrupted_poll(void) {
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        start(false);
+        gpib_handle_t t, b;
+        oracle_set_stb(&peer, 0x21, false);
+        oracle_stall_talker(&peer, true);
+        REQUIRE(gpib_serial_poll(&dut, 6, &t, &b) == GPIB_OK);
+        for (unsigned i = 0; i < 200 && !(peer.spe && peer.talk &&
+             !vbus_level(&bus, VBL_ATN)); ++i) pump(1);
+        REQUIRE(peer.spe && peer.talk && !vbus_level(&bus, VBL_ATN));
+        REQUIRE(gpib_request_cancel(&dut, t) == GPIB_OK);
+        complete(t, b, GPIB_TERM_CANCELED);
+        oracle_stall_talker(&peer, false);
+        size_t before = peer.n_cmds;
+        if (mode == 2) {
+            REQUIRE(gpib_interface_clear(&dut) == GPIB_OK);
+            pump(140);
+            CHECK(!peer.spe);
+        }
+        if (mode == 0) {
+            const uint8_t sample[] = { 0x5a };
+            uint8_t rx = 0;
+            oracle_arm_reply(&peer, sample, 1, true);
+            run((gpib_request_t){ .kind = GPIB_REQ_RECEIVE, .address.primary = 6,
+                .rx_data = &rx, .rx_cap = 1, .deadline_us = peer.now_us + 1000 });
+            CHECK(rx == sample[0]);
+        } else {
+            run((gpib_request_t){ .kind = GPIB_REQ_SEND, .listeners = targets,
+                .listener_count = 1, .tx_data = "X", .tx_len = 1,
+                .send_term = GPIB_SEND_END, .deadline_us = peer.now_us + 1000 });
+            pump(32);
+            CHECK(peer.rx_len == 1 && peer.rx[0] == 'X');
+            CHECK(!dut.spas_tx_active);
+        }
+        CHECK(!peer.spe && dut.line.tk.sp == GPIB_T_SPIS);
+        REQUIRE(peer.n_cmds > before);
+        CHECK(peer.cmds[before].raw == (mode == 2 ? 0x45 : 0x19));
+        stop();
+    }
+}
+
 void suite_section16(void) {
+    interrupted_poll();
     raw_and_setup();
     send_parts();
     receive_parts();

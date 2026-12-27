@@ -26,7 +26,7 @@
  *    the guard;
  *  - ledger drains to all-terminal before every ack cycle ends.
  *
- * Deterministic: seeded LCG; a failing seed reproduces by number. */
+ * Deterministic: seeded xorshift32; a failing seed reproduces by number. */
 
 #define CH_THIEF 2
 #define CH_MAX_ROUNDS 600000u
@@ -84,8 +84,9 @@ static bool ch_read_lines(void *user, gpib_line_snap_t *snap) {
     }
     /* Occasional instrument-side chaos: random service requests. */
     if ((ch_rnd(c) % 613u) == 0u) {
-        oracle_set_stb(&c->peer, (uint8_t)(0x40u | (ch_rnd(c) & 0x3Fu)),
-                       (ch_rnd(c) & 1u) != 0u);
+        /* Explicit draw order keeps a seed reproducible across compilers. */
+        bool request = (ch_rnd(c) & 1u) != 0u;
+        oracle_set_stb(&c->peer, (uint8_t)(0x40u | (ch_rnd(c) & 0x3Fu)), request);
     }
     /* The instrument's own round, then the snapshot. */
     return oracle_port_read_lines(&c->peer, snap);
@@ -423,8 +424,19 @@ void suite_stress(void) {
     /* Fixed seed set: deterministic, reproducible by number. */
     chaos_seed_run(1u);
     chaos_seed_run(2u);
+    /* ATN interruption during a poll, then traffic and an idle gap. */
+    chaos_seed_run(19u);
+    chaos_seed_run(175u);
     chaos_seed_run(0xACE1u);
     chaos_seed_run(0xBADC0DEu);
     chaos_seed_run(0x5EED5u);
     chaos_seed_run(0xFACE8u);
+    /* Optional additional consecutive seeds, starting at 3. */
+    const char *opt = getenv("GPIB_CHAOS_COUNT");
+    if (opt) {
+        char *end;
+        unsigned long count = strtoul(opt, &end, 10);
+        REQUIRE(*opt >= '0' && *opt <= '9' && !*end && count <= 1000000ul);
+        for (uint32_t i = 0; i < count; ++i) chaos_seed_run(i + 3u);
+    }
 }
